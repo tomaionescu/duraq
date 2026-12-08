@@ -37,6 +37,29 @@ ENTRIES = [
      "                self.disk.sync(self.segment)\n",
      "tests/test_fault.py::test_fault_every_sync", "failed but the workload went on"),
 ]
+SIM = "tests/test_sim.py::test_sim_seeds"
+ENTRIES += [
+    ("Z7", "ack and nack ignore the attempt number", "duraq/engine.py",
+     "        if job.state != LEASED or job.attempts != attempt:\n", "        if job.state != LEASED:\n", SIM, "H5:"),
+    ("Z8", "a reply is released one batch early (gate off by one)", "duraq/engine.py",
+     "        return (status, value), self.wal.last_lsn\n", "        return (status, value), self.wal.last_lsn - 1\n",
+     "tests/test_crash_queue.py::test_ce_queue_workload", "G1/G2:"),
+    ("Z9", "the lease reply is not gated on the sync", "duraq/engine.py",
+     '        return self._reply("OK", taken)\n', '        return ("OK", taken), 0\n', SIM, "H4:"),
+    ("Z10", "the dead-letter threshold is off by one", "duraq/engine.py",
+     "        if job.attempts >= self.cfg.max_attempts:\n", "        if job.attempts > self.cfg.max_attempts:\n",
+     SIM, "H6:"),
+    ("Z11", "backoff ignored (ready_at = now)", "duraq/engine.py",
+     "        ready_at = now + self.backoff(job.attempts)\n", "        ready_at = now\n", SIM, "H8:"),
+    ("Z12", "an expired lease is released in memory without a RETRY record", "duraq/engine.py",
+     "                self._end(job, now, TIMEOUT)\n",
+     "                job.state, job.time_ms = READY, now\n"
+     "                heapq.heappush(self.ready, (now, job.id))\n",
+     "tests/test_engine.py::TestEngineMachine", "replay bytes differ"),
+    ("Z13", "expiry fires before the deadline", "duraq/engine.py",
+     "        while self.leases and self.leases[0][0] <= now:\n",
+     "        while self.leases and self.leases[0][0] <= now + 1000:\n", SIM, "H9:"),
+]
 if sys.platform == "darwin":
     # Not catchable in simulation; only the spy test sees it, and only on macOS.
     ENTRIES.append(("Z0", "RealDisk.sync uses plain fsync", "duraq/disk.py",

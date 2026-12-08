@@ -1,6 +1,6 @@
 # duraq: design
 
-Status: milestone M1 is built (the log, recovery, the simulated disk, crash enumeration, the zoo Z0 to Z6, benchmarks B0 and B1). Its done-condition 6 (CI green on macOS and Ubuntu) is open, because CI has not run yet. M2 to M6 are design only. Where M1 as built differs from this text, section 11.1 says what changed and why. Measured numbers are the informal measurements in section 1.1 and the B0, B1 and test-cost results in README.md, each with its command. Every other number is a limit, a budget or a prediction, and is labelled as such.
+Status: milestones M1 and M2 are built. M1: the log, recovery, the simulated disk, crash enumeration, the zoo Z0 to Z6, benchmarks B0 and B1. M2: `state.py`, `engine.py`, the simulation and the history checker, the zoo Z7 to Z13, benchmark B2 and the simulator part of B8. M2 runs in process only; there is no server yet. The done-condition "CI green" of M1, and "200 seeds in CI" of M2, are open, because CI has not run yet. The same 200 seeds pass locally. M3 to M6 are design only. Where the code differs from this text, sections 11.1 (M1) and 11.2 (M2) say what changed and why. Measured numbers are the informal measurements in section 1.1 and the B0, B1, B2, B8 and test-cost results in README.md, each with its command. Every other number is a limit, a budget or a prediction, and is labelled as such.
 
 ## Summary
 
@@ -35,7 +35,7 @@ One rule shapes the code: the core does no I/O and reads no clock. Disk is an in
 
 ### 1.1 Measured facts
 
-Measured on the development laptop (MacBook, Apple silicon, macOS), informally, before this design. Benchmark B0 (section 10) republished the sync costs on 2026-12-08 with raw samples (README.md, `bench/results/b0-2026-12-08.json`, `python bench/sync_bench.py`): plain `fsync` p50 23 to 87 µs and `F_FULLFSYNC` p50 3.0 to 3.8 ms, depending on the write size (4 KiB to 1 MiB). The table below is the earlier measurement and is kept as it was.
+Measured on the development laptop (MacBook, Apple silicon, macOS), informally, before this design. Benchmark B0 (section 10) republished the sync costs on 2026-12-08 with raw samples (README.md, `bench/results/b0-2026-12-08.json`, `python bench/sync_bench.py`): plain `fsync` p50 22 to 88 µs and `F_FULLFSYNC` p50 3.1 to 3.7 ms, depending on the write size (4 KiB to 1 MiB). The table below is the earlier measurement and is kept as it was.
 
 | Fact | Value |
 |---|---|
@@ -86,7 +86,7 @@ Consequences:
 | Worker crash, worker paused longer than its lease, duplicate or late ack | Handled | Leases and attempt numbers |
 | Client retry, lost reply | Handled | Idempotency key; stale attempt gets `STALE` |
 | Wall clock jumps forward | Leases expire early. Extra deliveries, which at-least-once allows | Simulated |
-| Wall clock jumps backward | The server uses `max(wall, last_now)` within one run. After a restart, leases may expire late | Simulated |
+| Wall clock jumps backward | The server uses `max(wall, last_now)` within one run, so server time stands still until the wall clock passes `last_now`. For that long no lease expires and no backoff ends. Times written during a forward jump (enqueue time, `ready_at`, deadline) delay those jobs by the jump, also after a restart. After a restart, leases may expire late | Simulated with jumps of up to 2 s |
 | Network loss, delay, duplication, reordering, partition (M4 onward) | Handled by client retry with key. Simulated. A real partition is exercised only by the outside checker (M5) | |
 | A drive that reports a flush it did not do; misdirected writes; old blocks reappearing; corruption that keeps a valid CRC-32; memory corruption; hostile clients; an operator who promotes both nodes; unsynced bytes that happen to form a batch with a valid CRC | **Out of scope** | Stated in the README |
 
@@ -123,9 +123,9 @@ Preconditions for all of them: sync mode `full` (the default), a disk that behav
 | G7 | **One lease at a time (server view).** A job is leased again only after its previous lease ended: by a nack, or by expiry processed at or after the deadline on the server clock. Not guaranteed: that two workers never run the same job at once. A paused worker can outlive its lease. |
 | G8 | **Fencing.** Attempt numbers of a job are strictly increasing and never reused, including across crashes. An `ack` or `nack` whose attempt is not the current lease's attempt returns `STALE` and changes nothing. |
 | G9 | **At-least-once.** A job under G1 is never dropped silently. If the server stays up and workers keep leasing, it is eventually acked or dead. |
-| G10 | **Bounded attempts and backoff.** A job is leased at most `max_attempts` times. Then it is dead: kept, listable, never leased. Lease k+1 is not granted before (end of lease k) + `min(base * 2^(k-1), cap)`. |
+| G10 | **Bounded attempts and backoff.** A job is leased at most `max_attempts` times. Then it is dead: kept, listable, never leased. Lease k+1 is not granted before (end of lease k) + `min(base * 2^(k-1), cap)`. The bound is for a fixed `max_attempts`. After it is lowered across a restart, a job that already has that many attempts gets one more lease, then it is dead. |
 | G11 | **Idempotent enqueue.** Acknowledged enqueues with the same key return the same `job_id` and create one job, while the job is live or among the last 65,536 completed keyed jobs. Holds across crashes and compaction. |
-| G12 | **Admission.** Over a limit, `enqueue` returns `BUSY` and changes nothing. The limits of section 7.7 hold after every command. `ack`, `nack` and expiry are never refused for capacity. |
+| G12 | **Admission.** Over a limit, `enqueue` returns `BUSY` and changes nothing. The limits of section 7.7 hold after every command. `ack`, `nack` and expiry are never refused for capacity. After a limit is lowered across a restart below the live count, the count stays above it: `enqueue` returns `BUSY` and `lease` returns no jobs until the count falls below the limit. |
 | G13 | **Simulation determinism.** The same seed gives a byte-identical history, also under a different `PYTHONHASHSEED`. |
 | G14 | **Replicated durability (M6).** A reply implies the record is durable on the leader and on the follower. After a manual promote, the new leader holds every acknowledged record. |
 
@@ -367,8 +367,8 @@ Retrying after a timeout or a lost connection:
 |---|---|---|
 | `enqueue` with key | Yes | `DUP` with the same `job_id` |
 | `enqueue` without key | No. It may create a second job | The client library generates a key by default |
-| `ack` | Yes | `GONE` means the first ack landed |
-| `nack` | Yes | `STALE` or `GONE` means the first one landed |
+| `ack` | Yes | `GONE`: the job is finished (acked, or dead and dropped). `STALE`: the lease ended before the ack ran; the job runs again or is dead |
+| `nack` | Yes | `STALE` or `GONE`: the lease is over, by this nack or by expiry; which one is not known |
 | `lease` | Nothing to retry | The jobs come back after `lease_ms`. One attempt is used up |
 
 To protect an external system, a worker passes `(job_id, attempt)` with its write. The external system rejects an attempt lower than the highest it has seen for that job. G8 makes this correct.
@@ -438,7 +438,7 @@ The engine keeps two heaps: `ready` of `(ready_at, job_id)` and `leases` of `(de
 
 `backoff(k) = min(base * 2^(k-1), cap)`. Defaults: 1 s and 5 min. No jitter.
 
-`lease(n, lease_ms, now)`:
+`lease(n, lease_ms, now)` (`lease_ms` below 1 gets `BAD_REQUEST`):
 1. While fewer than n are taken, `leased < max_leased`, and the top of `ready` has `ready_at <= now`: pop; skip if stale; write LEASE(`job_id, attempts + 1, now + lease_ms`).
 2. The reply is gated like every other reply. The LEASE record is durable before the worker sees the job.
 
@@ -472,7 +472,7 @@ Invariant at every step: the directory holds one valid snapshot S and segments t
 
 ### 7.6 Clock
 
-The server reads the wall clock once per loop iteration and clamps it: `now = max(wall, last_now)`. `last_now` is not persisted. Only the engine sees `now`. Records carry the times they need (`ready_at`, `deadline`), so replay never reads a clock.
+The server reads the wall clock once per loop iteration and clamps it: `now = max(wall, last_now)`. `last_now` is not persisted. After a backward jump, server time stands still until the wall clock passes `last_now`: for the length of the jump no lease expires and no backoff ends. Times written during a forward jump (enqueue time, `ready_at`, deadline) delay those jobs by the same amount, also after a restart. G9 still holds; the delay is not bounded by `lease_ms`. Only the engine sees `now`. Records carry the times they need (`ready_at`, `deadline`), so replay never reads a clock.
 
 ### 7.7 Limits and admission
 
@@ -680,7 +680,7 @@ From M2, CE also checks at the queue level: every acknowledged operation is refl
 | H4 | The attempts seen in lease replies for one job are strictly increasing. None repeats, also across crash markers. |
 | H5 | No `OK` ack or nack for attempt a, if a lease reply with a higher attempt for that job completed before the ack was invoked. |
 | H6 | No attempt above `max_attempts`. A job seen in the dead list is never leased afterwards. |
-| H7 | All `OK` and `DUP` enqueue replies for one key carry one `job_id` (within the window). |
+| H7 | All `OK` and `DUP` enqueue replies for one key carry one `job_id` (within the window). A leased job that carries the payload sent with a key is that key's job. |
 | H8 | Lease k+1 of a job is not granted before (nack invoke time, or deadline of lease k) + `backoff(k)`. |
 | H9 | Every redelivery has a cause: lease k+1 is granted before the deadline of lease k only if a nack for attempt k returned `OK` or has an unknown outcome. |
 
@@ -715,7 +715,7 @@ Each entry is a text replacement (D18). CI applies each one to a copy of the sou
 | Z4 | Recovery truncates at any bad batch (no later-batch check) | FLIP | M1 |
 | Z5 | No `sync_dir` after creating the segment | CE directory variants, I1 | M1 |
 | Z6 | A sync error is caught and the sync retried | FAULT | M1 |
-| Z7 | `ack` ignores the attempt number | SIM with paused worker, H5 | M2 |
+| Z7 | `ack` ignores the attempt number | SIM with late acks (paused workers, restarts, clock jumps), H5 | M2 |
 | Z8 | A reply is released one batch early (gate off by one) | CE over queue workloads | M2 |
 | Z9 | The `lease` reply is not gated on the sync | SIM with crash, H4 | M2 |
 | Z10 | The dead-letter threshold is off by one | SIM, H6 | M2 |
@@ -737,7 +737,7 @@ Each entry is a text replacement (D18). CI applies each one to a copy of the sou
 
 ## 10. Measurement plan
 
-B0 and B1 are measured (README.md, `bench/results/*-2026-12-08.json`, with their commands). Everything else in this section is planned.
+B0, B1, B2 and the simulator part of B8 are measured (README.md, `bench/results/*-2026-12-08.json`, with their commands). Everything else in this section is planned.
 
 Rules for every published number:
 
@@ -853,6 +853,45 @@ Done when:
 - DET passes (G13).
 - Z7 to Z13 are caught or listed as not caught.
 - B2 and the simulator part of B8 are published.
+
+### 11.2 M2 as built: changed decisions and precisions
+
+Each item says what the design said, what was built, and why. Results are in README.md.
+
+1. **Admission limits are built in M2.** Section 11 put "limits of 7.7" in M3, and M2 excluded only admission by bytes of log. Built: `max_jobs`, `max_bytes` (live payload and key bytes), `max_leased`, and `BAD_REQUEST` for a payload over 64 KiB or a key over 64 bytes. Why: PROP must show "limits hold" in M2. The batch limits (`max_batch_bytes`, `max_batch_records`) belong to the server loop and come with it (M4).
+2. **`Config.max_attempts` defaults to 5.** The design named the setting but gave no default.
+3. **`State` keeps two counters**, `bytes` and `leased`, which 4.3 does not list. Why: admission and `lease` would otherwise scan every job. They are derived from the jobs, so they are not encoded, and PROP checks them against a recount after every command.
+4. **`State.encode(last_lsn)` writes the snapshot format of 5.5 now**, and is the canonical encoding that tests compare. `State.decode` is not built; it is M3. `keys` is not encoded: it is the keys of the live jobs and of `done`. PROP compares `keys` separately.
+5. **A contradicting record raises `Corruption(f"record {lsn}", 0, reason)`.** `Corruption` carries a file name and an offset, and `apply` knows neither. The record's LSN takes the place of the name.
+6. **A record with a valid CRC but a malformed payload raises `struct.error`, not `Corruption`.** Only the engine writes records, and damage that keeps a valid CRC is out of scope (section 2).
+7. **The ready heap has no lazy deletion and is never rebuilt.** 7.3 said both heaps use lazy deletion and are rebuilt when too long. Built: every READY job has exactly one `ready` entry, and only `lease` takes a job out of READY, by popping that entry. So `ready` never holds a stale entry. The `leases` heap keeps entries of leases that ended by ack or nack, skips them in `tick`, and is rebuilt in `tick` when longer than twice the leased count plus 1,024.
+8. **Replies are `(status, value)` tuples.** `enqueue`: the job id for `OK` and `DUP`. `lease`: a list of `(job_id, attempt, deadline_ms, payload)`. `nack`: `"retry"` or `"dead"`. `dead_list`: a list of `(job_id, payload)`. `stats`: a dict of `jobs`, `leased`, `bytes`. Every other value is `None`.
+9. **`open_engine(disk, cfg)`** is added: a new `State`, `recover(disk, state.apply)`, then `Engine`. Tests, the simulation and B2 use it.
+10. **The engine does not clamp time.** `now = max(wall, last_now)` (7.6) is the caller's job. The simulation does it, and resets `last_now` on restart. No checker rule can see whether the caller clamps: with the clamp removed, or with `last_now` kept across a restart, SIM still passes, because H8 uses the nack invoke time, which bounds the server time without the clamp.
+11. **The simulated server runs each request when it arrives**, not at the start of a loop iteration as in 7.2 step 2. It reads the clock for that request, holds the reply, and commits on its own steps every 1 to 5 ms. Why: rule H8 needs a lower bound on the server's time at a nack, and the client knows only its invoke time. When the server reads the clock at the invoke, its time is at least the invoke time even when the wall clock jumps back. If requests waited in an inbox, a backward jump between the invoke and the next step would make H8 fail on a correct history. M4 must revisit this: over a network the invoke time is on another clock.
+12. **History times are the host's wall clock, which jumps.** H8 and H9 compare server times taken from lease replies (grant = deadline − `lease_ms`), and the nack invoke time as a lower bound. Expiry needs `deadline <= now` on the server clock and a lease needs `ready_at <= now`, so these comparisons hold across restarts that move the clock back.
+13. **H9 never fails alone.** With a backoff above zero, a lease granted before the previous deadline without a nack also breaks H8. Both are kept, because they name different causes, and Z13 is reported as H9.
+14. **H1 is checked in its drained form only.** Every simulated run ends with the drain phase and a last `dead_list`. "Still live" cannot be read from a client-side history without such a listing. A `GONE` reply counts as a removal only after an ack or drop of that job whose outcome was lost.
+15. **H2 also accepts the payload of an enqueue that returned `DUP`**, besides `OK` and unknown outcomes, because a `DUP` reply does not say which payload the job holds. A job id from an `OK` reply must carry exactly that enqueue's payload.
+16. **H4 orders attempts by the completion of the lease replies.** A crash marker needs no special case: an attempt seen twice is a repeat whatever happened between.
+17. **The simulation has an operator** that lists dead jobs and drops about half of them. Why: dead jobs count toward `max_jobs`, and with `max_jobs` 5 a run could fill up with dead jobs and never drain. This also exercises DROP and the dead-list rule of H6.
+18. **Faults in the simulation.** A server crash happens only at a server step: before, inside or after its commit. Lost replies are a fault of the delivery, not of a network model; the network is M4. Clock jumps are a random walk of up to 2 s per jump. Settings are drawn per seed (README.md). The first settings rarely caught Z9, so the crash rate and the load were raised. Each fault is counted where it is injected, and the SIM test requires every count to be above zero over the 200 seeds, so a fault that is switched off by mistake fails the test.
+19. **`pytest --seed N`** is an option defined in `tests/conftest.py`. `test_sim_seeds` then runs only that seed.
+20. **Z7 is planted in the check that `ack` and `nack` share**, so it breaks both. The design described it for `ack`. One shared check is smaller than two copies, and a zoo entry must match its text exactly once.
+21. **Z8 is caught by a reply driver that releases early when it can.** In CE over the queue workload, held replies are released whenever `durable_lsn` reaches their gate, checked after every operation, not only after a commit. If replies were released only after a commit, every gate up to `last_lsn` would pass and a gate one too low could not show.
+22. **Z13 makes expiry fire up to 1 s early** (`deadline <= now + 1000`). The design did not say how early.
+23. **CE over the queue workload is one fixed workload of 22 operations** that writes every record type and gets the replies `OK`, `DUP` and `GONE` (not `STALE`, `BUSY` or `BAD_REQUEST`; PROP and the unit tests cover those). It does not crash inside recovery, which M1 enumerates for the same `recover`, and it does not continue the workload after recovery. It checks 173 crash states. The count is printed, not pinned: the crash model it would guard is pinned by the M1 test.
+24. **The DET import test is an allowlist.** The four core files may import only `struct`, `zlib`, `heapq`, `collections`, `dataclasses`, `typing` and `duraq`. That is stricter than the list of forbidden modules in 4.1: a denylist let `datetime`, `uuid` and `open()` through. The test also forbids set literals and calls to `set()`, `frozenset()`, `id()`, `hash()`, `open()`, `__import__()`, `eval()` and `exec()`. That is stricter than "never iterate a set", and simpler to check. DET also pins the history hashes of seeds 3, 11 and 42, so a change that alters every run the same way fails it.
+25. **B2 measures cycles**: k enqueues, commit, one lease of k, commit, k acks, commit, for k = 1, 16, 256, with 200,000 jobs per run. **B8 counts events of the simulation's event heap.** Server steps are events too, so events per second describes this mix only.
+26. **Mutation rounds.** As in M1, one-line breaks were planted in copies of the source, with scripts that are not in the repository. Tests were added for the breaks that changed behaviour and were missed. The tests that came from this are in items 27 to 33 and in README.md.
+27. **`lease` and `tick` pop a heap entry only after its record is written.** The first build popped first. If the write raised (a deadline that does not fit in `u64`, or a batch over 4 MiB), the job stayed READY or LEASED in `State` but had left its heap: it was never leased again, or its lease never expired, until a restart (G9). Built: the pop comes after the write, and `lease_ms` below 1 gets `BAD_REQUEST`. Checking the type and the upper bound of `lease_ms` is left to the protocol (M4). Test: `test_a_write_that_raises_strands_no_job`.
+28. **H7 also checks leased payloads.** A retry after a lost enqueue reply is the main case for keys, and the checker did not see it: the first job's id was never in a reply. Built: a leased job whose payload was sent with a key must be that key's job. This assumes each key is sent with one payload of its own, which holds in the simulation. An engine that forgets the key of a completed job now fails SIM.
+29. **Unit tests for replies no other test reached**: `DUP` before `BUSY` when the queue is full, `OK(dead)` for a nack on the last attempt, and `DUP` for the key of an acked or dropped job.
+30. **Three checker tests**: H5 for a nack, a `STALE` nack that explains nothing (H8, H9), and a job known only from a `DUP` reply (H1).
+31. **PROP commits only in a rule.** The first build committed in the invariant after every rule, so a restart never lost a record. Built: a `commit` rule. The invariant replays the log and then the records not yet committed, and compares with the live bytes.
+32. **G10 and G12 hold for a fixed configuration.** D7 allows the configuration to change across a restart. Lowering `max_attempts` gives a job that already has that many attempts one more lease. Lowering a limit below the live count leaves the count above it until it drains. G10 and G12 now say so. The code alternative, a DEAD record written from READY in `lease`, would change 5.4 and was not built.
+33. **The retry meanings in section 6 were wrong.** An ack retry can get `GONE` when the first ack never ran (the lease expired, the job went dead and was dropped), and a nack retry can get `STALE` when the first nack never ran (the lease expired). Section 6 now says what the replies prove.
+34. **D19 is revisited: a reference model test exists.** D19 rejected a separate model of the queue. A review asked for one, so `tests/test_model.py` was added: a dict of jobs written from 5.4, 7.3 and 7.7, sharing no code with `sim.py` or `checker.py`. It runs random commands, a clock that also jumps back, commits and crashes through `SimDisk.crash_random`, with the key window patched to 3, and compares every reply, gate and the job table with the engine. It is a test file, so it is outside the harness budget of 4.2. Three checker tests were added in the same review: H1 uses the last `dead_list`, a nack of an earlier attempt explains no redelivery (H8, H9), and the H9 boundary at the deadline.
 
 ### M3. Segments, snapshot, compaction, admission (about 4 weeks)
 
