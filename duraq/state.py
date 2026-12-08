@@ -2,7 +2,7 @@
 
 apply() folds one log record into the state. It has no clock, no configuration and no policy,
 so replaying the log gives the state the engine built (G5). Record payloads are in DESIGN.md 5.4,
-the canonical encoding in 5.5.
+the canonical encoding and the snapshot format in 5.5.
 """
 
 import struct
@@ -23,6 +23,7 @@ RETRY = struct.Struct("<QQB")  # job_id, ready_at_ms, reason
 DEAD_RECORD = struct.Struct("<QB")  # job_id, reason
 SNAP_MAGIC = b"DURAQSNP"
 SNAP_HEADER = struct.Struct("<8sHHIQIIIQ")  # without the trailing header_crc
+SNAP_BODY = SNAP_HEADER.size + 4  # offset of the body
 JOB_ENTRY = struct.Struct("<QBIQBI")  # job_id, state, attempts, time_ms, key_len, payload_len
 DONE_ENTRY = struct.Struct("<QB")  # job_id, key_len
 
@@ -105,3 +106,44 @@ class State:
         head = SNAP_HEADER.pack(SNAP_MAGIC, 1, 0, zlib.crc32(body), last_lsn, 0, len(jobs), len(self.done),
                                 len(body))
         return head + struct.pack("<I", zlib.crc32(head)) + body
+
+    def decode(self, data: bytes, name: str) -> int:
+        """Fill this new State from snapshot bytes made by encode. Returns last_lsn.
+
+        Raises Corruption, with the file name and an offset, for any damage: a CRC or a header field
+        that does not match, or a body that encode could not have written. So bytes that decode accepts
+        encode back to themselves. keys is rebuilt: each key maps to the highest job id that has it.
+        """
+        if len(data) < SNAP_BODY or struct.unpack_from("<I", data, SNAP_HEADER.size)[0] != zlib.crc32(data[:44]):
+            raise Corruption(name, 0, "bad snapshot header")
+        magic, version, reserved, body_crc, last_lsn, epoch, jobs, done, body_len = SNAP_HEADER.unpack_from(data)
+        if magic != SNAP_MAGIC or version != 1 or reserved != 0 or epoch != 0 or done > WINDOW:
+            raise Corruption(name, 0, "bad snapshot header")
+        if body_len != len(data) - SNAP_BODY or zlib.crc32(data[SNAP_BODY:]) != body_crc:
+            raise Corruption(name, SNAP_BODY, "bad snapshot body")
+        pos, prev = SNAP_BODY, 0
+        try:
+            for _ in range(jobs):
+                job_id, state, attempts, time_ms, key_len, size = JOB_ENTRY.unpack_from(data, pos)
+                key = data[pos + JOB_ENTRY.size:pos + JOB_ENTRY.size + key_len]
+                payload = data[pos + JOB_ENTRY.size + key_len:pos + JOB_ENTRY.size + key_len + size]
+                if not prev < job_id <= last_lsn or state > DEAD:
+                    raise Corruption(name, pos, "bad job entry")
+                self.jobs[job_id] = Job(job_id, payload, key, state, attempts, time_ms)
+                self.bytes += size + key_len
+                self.leased += state == LEASED
+                pos, prev = pos + JOB_ENTRY.size + key_len + size, job_id
+            for _ in range(done):
+                job_id, key_len = DONE_ENTRY.unpack_from(data, pos)
+                key = data[pos + DONE_ENTRY.size:pos + DONE_ENTRY.size + key_len]
+                if not key:  # only keyed jobs enter done
+                    raise Corruption(name, pos, "bad done entry")
+                self.done.append((job_id, key))
+                pos += DONE_ENTRY.size + key_len
+        except struct.error:
+            raise Corruption(name, pos, "snapshot body ends inside an entry") from None
+        if pos != len(data):  # also catches a key or payload cut short by the end of the body
+            raise Corruption(name, pos, "the entries do not end where the body ends")
+        ids = sorted([(job.id, job.key) for job in self.jobs.values() if job.key] + list(self.done))
+        self.keys = {key: job_id for job_id, key in ids}
+        return last_lsn

@@ -16,6 +16,7 @@ class Disk(Protocol):
     def truncate(self, name: str, size: int) -> None: ...
     def unlink(self, name: str) -> None: ...
     def sync_dir(self) -> None: ...
+    def rename(self, old: str, new: str) -> None: ...
 
 
 class RealDisk:
@@ -73,6 +74,13 @@ class RealDisk:
         os.unlink(self._path(name))
         if name in self.fds:
             os.close(self.fds.pop(name))
+
+    def rename(self, old: str, new: str) -> None:
+        os.rename(self._path(old), self._path(new))
+        if new in self.fds:  # the file that new named is replaced
+            os.close(self.fds.pop(new))
+        if old in self.fds:
+            self.fds[new] = self.fds.pop(old)
 
     def sync_dir(self) -> None:
         # B0 found that F_FULLFSYNC succeeds on a directory descriptor on macOS.

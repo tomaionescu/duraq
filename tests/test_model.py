@@ -123,7 +123,8 @@ def run(seed: int, steps: int = 150) -> list:
     rng = random.Random(seed)
     cfg = Config(max_attempts=rng.randint(1, 4), backoff_base_ms=rng.choice([1, 10, 100]),
                  backoff_cap_ms=rng.choice([10, 300]), max_jobs=rng.choice([3, 8, 100]),
-                 max_bytes=rng.choice([20, 60, 10**6]), max_leased=rng.choice([1, 3, 100]))
+                 max_bytes=rng.choice([20, 60, 10**6]), max_leased=rng.choice([1, 3, 100]),
+                 segment_bytes=rng.choice([100, 300, 16 * 2**20]))  # small segments roll and compact
     disk = SimDisk()
     engine, model = open_engine(disk, cfg), Model(cfg)
     durable = copy.deepcopy(model)

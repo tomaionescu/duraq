@@ -3,10 +3,13 @@
 One random.Random(seed) makes every choice. Events run in (time, seq) order on a simulated clock.
 Actors: producers that retry with keys and send duplicates; workers that ack, nack, crash, or pause
 past their lease; an operator that lists and drops dead jobs. Faults: server crashes (also inside a
-commit and inside recovery) through SimDisk.crash_random, lost replies, wall-clock jumps.
+commit, a segment roll, a compaction and recovery) through SimDisk.crash_random, lost replies,
+wall-clock jumps. Segments are small, so rolls and compactions happen many times per seed.
 The server runs a request when it arrives, at max(wall clock, last now), holds the reply until
 wal.durable_lsn >= gate_lsn, and commits on its own steps. A crash loses every held reply.
+After each restart the recovered state must equal a full replay of the log (G5).
 The run ends with a phase without faults, in which the queue must drain.
+With full=True the queue holds at most 2 jobs and 20 bytes, so enqueues are refused often (G12).
 
     python tests/sim.py SEED...    prints the history hash and the counts of each run
 """
@@ -17,7 +20,7 @@ import random
 import sys
 
 from duraq.engine import Config, open_engine
-from duraq.state import DEAD
+from duraq.state import DEAD, State
 from simdisk import Crash, SimDisk
 
 START = 1_000_000_000  # wall clock at time 0, in ms
@@ -25,10 +28,13 @@ TAKES_NOW = ("enqueue", "lease", "nack")  # engine methods whose last argument i
 
 
 class Sim:
-    def __init__(self, seed: int) -> None:
+    def __init__(self, seed: int, full: bool = False) -> None:
         rng = self.rng = random.Random(seed)
         self.cfg = Config(max_attempts=rng.randint(1, 4), backoff_base_ms=rng.choice([10, 50, 200]),
-                          backoff_cap_ms=1000, max_jobs=rng.choice([5, 1000]), max_leased=rng.choice([2, 1000]))
+                          backoff_cap_ms=1000, max_jobs=rng.choice([5, 1000]), max_leased=rng.choice([2, 1000]),
+                          segment_bytes=rng.choice([150, 400, 1500]))
+        if full:
+            self.cfg.max_jobs, self.cfg.max_bytes = 2, 20
         self.events: list = []  # (time, seq, function, args)
         self.seq = 0
         self.time = 0  # simulated time in ms
@@ -43,12 +49,15 @@ class Sim:
         # Each fault is counted where it happens; test_sim_seeds requires every count above zero.
         self.counts = dict.fromkeys(("events", "crashes", "crashes_unsynced", "jobs", "ops", "sim_ms", "lost",
                                      "pauses", "nacks", "worker_crashes", "dup_enqueues", "dup_finishes",
-                                     "jumps_back", "recovery_crashes", "torn_tails"), 0)
+                                     "jumps_back", "recovery_crashes", "recovery_repairs", "busy", "rolls", "compactions",
+                                     "maintenance_crashes", "compaction_crashes", "snapshot_restarts"), 0)
         self.disk = SimDisk()
         self.engine = open_engine(self.disk, self.cfg)
         self.up = True
         self.last_now = 0
         self.held: list = []  # (gate_lsn, op_id, reply, done)
+        self.log: list = []  # (rtype, payload) of every committed record; record i has LSN i + 1
+        self.unsure: list = []  # the records of a commit that a crash interrupted
 
     def at(self, delay: int, fn, *args) -> None:
         self.seq += 1
@@ -73,6 +82,7 @@ class Sim:
             return
         method = getattr(self.engine, op)
         reply, gate = method(*args, self.now()) if op in TAKES_NOW else method(*args)
+        self.counts["busy"] += reply[0] == "BUSY"
         self.held.append((gate, op_id, reply, done))
         self.release()
 
@@ -92,15 +102,23 @@ class Sim:
     def step(self) -> None:
         """One server loop iteration: expire leases, commit, send the replies that are durable."""
         self.engine.tick(self.now())
+        wal = self.engine.wal
+        batch, segment = list(wal.pending), wal.segment
         if self.faults and self.rng.random() < 0.02:
-            self.disk.crash_at = self.disk.ops + self.rng.randint(0, 2)  # before, inside or after the commit
+            # Before, inside or after the commit, or inside a roll or a compaction if one runs.
+            self.disk.crash_at = self.disk.ops + self.rng.choice([0, 1, 2, self.rng.randint(3, 12)])
             try:
                 self.engine.commit()
             except Crash:
-                pass
+                self.counts["maintenance_crashes"] += wal.durable_lsn == wal.last_lsn  # the batch was synced
+                self.counts["compaction_crashes"] += wal.segment != segment  # the roll finished
+            self.unsure = batch
             self.crash()
             return
         self.engine.commit()
+        self.log += batch
+        self.counts["rolls"] += wal.segment != segment
+        self.counts["compactions"] += wal.segment != segment and wal.sealed == 0
         self.release()
         self.at(self.rng.randint(1, 5), self.step)
 
@@ -124,8 +142,16 @@ class Sim:
             except Crash:
                 self.counts["recovery_crashes"] += 1
             self.disk = self.disk.crash_random(self.rng)
+        self.counts["snapshot_restarts"] += any(name.endswith(".snap") for name in self.disk.names())
         self.engine = open_engine(self.disk, self.cfg)
-        self.counts["torn_tails"] += self.disk.ops > 0  # recovery truncated a torn batch
+        self.counts["recovery_repairs"] += self.disk.ops > 0  # a torn tail, a .tmp, covered files, a torn header
+        lsn = self.engine.wal.last_lsn
+        assert len(self.log) <= lsn <= len(self.log) + len(self.unsure), f"recovered to LSN {lsn}"
+        self.log += self.unsure[:lsn - len(self.log)]
+        full = State()
+        for i, (rtype, payload) in enumerate(self.log, 1):
+            full.apply(i, rtype, payload)
+        assert full.encode(lsn) == self.engine.state.encode(lsn), f"G5: the state recovered at LSN {lsn} is not the full replay"
         self.last_now = 0  # not persisted (DESIGN.md 7.6)
         self.up = True
         self.at(1, self.step)
@@ -228,8 +254,8 @@ class Sim:
         self.finished = True
 
 
-def run(seed: int) -> Sim:
-    sim = Sim(seed)
+def run(seed: int, full: bool = False) -> Sim:
+    sim = Sim(seed, full)
     rng = sim.rng
     for p in range(rng.randint(1, 3)):
         n = rng.randint(5, 30)

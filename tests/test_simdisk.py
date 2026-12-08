@@ -64,3 +64,48 @@ def test_flip_damages_the_synced_bytes():
     disk = SimDisk({"f": b"ab"})
     disk.flip("f", 0, 1)
     assert contents(disk) == [b"`b"]  # ord("a") ^ 1 == ord("`")
+
+
+def test_rename():
+    """After a crash a renamed file has its old name or its new one, never both and never neither.
+    The rename is durable only after sync_dir. The file's pending writes move with it."""
+    disk = SimDisk({"a": b"x", "b": b"old"})
+    disk.rename("a", "b")
+    assert disk.names() == ["b"] and disk.read("b") == b"x"
+    assert sorted((tuple(s.names()), s.read("b")) for _, s in disk.crash_states()) == [
+        (("a", "b"), b"old"), (("b",), b"x")]
+    disk.sync_dir()
+    assert [tuple(s.names()) for _, s in disk.crash_states()] == [("b",)]
+    disk = SimDisk({"t": b""})
+    disk.append("t", b"data")
+    disk.rename("t", "s")
+    got = {(tuple(st.names()), st.read(st.names()[0])) for _, st in disk.crash_states()}
+    assert {(("s",), b""), (("s",), b"data"), (("t",), b""), (("t",), b"data")} <= got
+
+
+def test_subsets_of_directory_operations():
+    """crash_states(subsets=True) keeps any subset of the unsynced directory operations, not only prefixes.
+    A rename or unlink acts only on the file it was issued for."""
+    disk = SimDisk()
+    disk.create("t")
+    disk.rename("t", "s")
+    disk.sync_dir()
+    disk.create("x")
+    disk.unlink("s")
+    assert sorted(tuple(st.names()) for _, st in disk.crash_states()) == [("s",), ("s", "x"), ("x",)]
+    assert sorted(tuple(st.names()) for _, st in disk.crash_states(subsets=True)) == [(), ("s",), ("s", "x"), ("x",)]
+    disk = SimDisk()
+    disk.create("t")
+    disk.rename("t", "s")
+    assert sorted(tuple(st.names()) for _, st in disk.crash_states(subsets=True)) == [(), (), ("s",), ("t",)]
+    # By identity, not by name: the unlink of "a" was issued for the renamed file, so it never removes the old "a".
+    disk = SimDisk({"a": b"old"})
+    disk.create("t")
+    disk.append("t", b"new")
+    disk.sync("t")
+    disk.rename("t", "a")
+    disk.unlink("a")
+    assert sorted((tuple(st.names()), tuple(st.read(n) for n in st.names()))
+                  for _, st in disk.crash_states(subsets=True)) == [
+        ((), ()), (("a",), (b"new",)), (("a",), (b"old",)), (("a",), (b"old",)), (("a",), (b"old",)),
+        (("a",), (b"old",)), (("a", "t"), (b"old", b"new")), (("a", "t"), (b"old", b"new"))]

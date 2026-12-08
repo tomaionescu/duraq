@@ -72,13 +72,16 @@ def _torn(before: bytes, chunk: bytes) -> list[tuple[str, bytes]]:
     return out
 
 
-def _apply_dir(names: dict[str, _File], ops: list[tuple[str, str, _File]]) -> dict[str, _File]:
+def _apply_dir(names: dict[str, _File], ops: list[tuple[str, str, _File, str]]) -> dict[str, _File]:
+    """Apply directory operations by file identity: unlink and rename act only if name still names f."""
     names = dict(names)
-    for kind, name, f in ops:
+    for kind, name, f, new in ops:
         if kind == "create":
             names[name] = f
         elif names.get(name) is f:
             del names[name]
+            if kind == "rename":
+                names[new] = f
     return names
 
 
@@ -88,7 +91,7 @@ class SimDisk:
     def __init__(self, files: dict[str, bytes] | None = None) -> None:
         self.files = {name: _File(data) for name, data in (files or {}).items()}
         self.synced_names = dict(self.files)  # directory as of the last sync_dir
-        self.dir_pending: list[tuple[str, str, _File]] = []  # ("create" | "unlink", name, file)
+        self.dir_pending: list[tuple[str, str, _File, str]] = []  # (create | unlink | rename, name, file, new name)
         self.ops = 0  # mutating calls so far
         self.crash_at: int | None = None  # raise Crash instead of doing operation number crash_at
         self.syncs = 0  # sync calls so far
@@ -115,7 +118,7 @@ class SimDisk:
         if name in self.files:
             raise FileExistsError(name)
         f = self.files[name] = _File()
-        self.dir_pending.append(("create", name, f))
+        self.dir_pending.append(("create", name, f, ""))
 
     def append(self, name: str, data: bytes) -> None:
         self._op()
@@ -146,22 +149,34 @@ class SimDisk:
         self._op()
         f = self._get(name)
         del self.files[name]
-        self.dir_pending.append(("unlink", name, f))
+        self.dir_pending.append(("unlink", name, f, ""))
+
+    def rename(self, old: str, new: str) -> None:
+        """Replaces new if it exists. After a crash the file has its old name or its new one."""
+        self._op()
+        f = self._get(old)
+        del self.files[old]
+        self.files[new] = f
+        self.dir_pending.append(("rename", old, f, new))
 
     def sync_dir(self) -> None:
         self._op()
         self.synced_names = _apply_dir(self.synced_names, self.dir_pending)
         self.dir_pending = []
 
-    def crash_states(self) -> Iterator[tuple[str, "SimDisk"]]:
+    def crash_states(self, subsets: bool = False) -> Iterator[tuple[str, "SimDisk"]]:
         """Post-crash disks at a fixed set of cut points from the model, labelled: each prefix
-        of the unsynced directory operations, combined with every variant of each file."""
-        for k in range(len(self.dir_pending) + 1):
-            names = _apply_dir(self.synced_names, self.dir_pending[:k])
+        of the unsynced directory operations (each subset if subsets is True), combined with
+        every variant of each file."""
+        n = len(self.dir_pending)
+        masks = itertools.product((0, 1), repeat=n) if subsets else ((1,) * k + (0,) * (n - k) for k in range(n + 1))
+        for mask in masks:
+            names = _apply_dir(self.synced_names, list(itertools.compress(self.dir_pending, mask)))
             choices = [[(f"{name}: {label}", name, data) for label, data in f.variants()]
                        for name, f in sorted(names.items())]
+            dir_label = "".join(map(str, mask)) if subsets else f"{sum(mask)}/{n}"
             for combo in itertools.product(*choices):
-                label = f"dir ops {k}/{len(self.dir_pending)}; " + "; ".join(c[0] for c in combo)
+                label = f"dir ops {dir_label}; " + "; ".join(c[0] for c in combo)
                 yield label, SimDisk({name: data for _, name, data in combo})
 
     def crash_random(self, rng: random.Random) -> "SimDisk":

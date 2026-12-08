@@ -23,5 +23,5 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
-      # Includes tests/test_zoo.py, which plants each bug Z1 to Z13 in a copy and requires its test to fail.
+      # Includes tests/test_zoo.py, which plants each bug Z1 to Z19 in a copy and requires its test to fail.
       - run: uv run --with pytest --with hypothesis pytest -q

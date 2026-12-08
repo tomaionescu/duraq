@@ -1,0 +1,83 @@
+"""Command line.
+
+    python -m duraq inspect DIR    list the files with their LSN ranges, run recovery on a copy,
+                                   and print the hash of the recovered canonical state
+
+inspect never changes DIR. It exits with 1 if recovery would refuse to start, and with 2 if DIR cannot be read.
+"""
+
+import argparse
+import hashlib
+import os
+import shutil
+import sys
+import tempfile
+
+from duraq.disk import RealDisk
+from duraq.recovery import owned, recover, snap_name, tmp_name
+from duraq.state import DEAD, LEASED, READY, State
+from duraq.wal import Corruption, decode_header, scan_segment, seg_name
+
+
+def describe(name: str, data: bytes) -> str:
+    if owned([name], tmp_name):
+        return "snapshot in progress; recovery removes it"
+    if owned([name], snap_name):
+        state = State()
+        try:
+            lsn = state.decode(data, name)
+        except Corruption as e:
+            return f"snapshot, damaged: {e}"
+        return f"snapshot up to LSN {lsn}: {len(state.jobs)} jobs, {len(state.done)} done keys"
+    if owned([name], seg_name):
+        base = decode_header(data)
+        if base is None:
+            return "segment, bad header"
+        records, end, later = scan_segment(data, base)
+        text = f"segment, LSN {base}..{base + len(records) - 1}" if records else f"segment at LSN {base}, no records"
+        if end < len(data):
+            text += f"; invalid from byte {end}" + (", with a valid batch after it" if later else "")
+        return text
+    return "not a duraq file"
+
+
+def inspect(root: str) -> int:
+    # Only plain files: a subdirectory (lost+found at a mount root) is not part of the log.
+    names = sorted(n for n in os.listdir(root) if os.path.isfile(os.path.join(root, n)))
+    for name in names:
+        with open(os.path.join(root, name), "rb") as f:
+            data = f.read()
+        print(f"{name}  {len(data):,} bytes  {describe(name, data)}")
+    with tempfile.TemporaryDirectory() as copy:  # recovery may truncate and unlink; inspect must not
+        for name in names:
+            shutil.copyfile(os.path.join(root, name), os.path.join(copy, name))
+        disk = RealDisk(copy, sync="none")
+        state = State()
+        try:
+            lsn = recover(disk, state.apply, state.decode).last_lsn
+        except Corruption as e:
+            print(f"verify: recovery refuses to start: {e}")
+            return 1
+        finally:
+            disk.close()
+    count = [sum(job.state == s for job in state.jobs.values()) for s in (READY, LEASED, DEAD)]
+    print(f"verify: ok, last LSN {lsn}, {len(state.jobs)} jobs ({count[0]} ready, {count[1]} leased, "
+          f"{count[2]} dead), {len(state.keys)} keys")
+    print(f"state sha256 {hashlib.sha256(state.encode(lsn)).hexdigest()}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m duraq")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("inspect", help="list, verify and hash a data directory without changing it").add_argument("dir")
+    args = parser.parse_args(argv)
+    try:
+        return inspect(args.dir)
+    except OSError as e:  # a missing or unreadable DIR; 2 keeps exit code 1 for "recovery would refuse"
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

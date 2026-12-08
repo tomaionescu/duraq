@@ -1,4 +1,5 @@
-"""SIM + HC over 200 seeds (G1, G2, G7 to G11), DET (G13), and the determinism rules of DESIGN.md 4.1."""
+"""SIM + HC over 200 seeds (G1, G2, G5, G7 to G12), the full queue (G12), DET (G13), and the determinism rules of
+DESIGN.md 4.1."""
 
 import ast
 import os
@@ -9,7 +10,9 @@ from collections import Counter
 
 from checker import check
 from duraq.state import DEAD
+from duraq.wal import SEG_HEADER, decode_batch, decode_header, encode_batch
 from sim import history_hash, run
+from simdisk import SimDisk
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SEEDS = 200
@@ -33,6 +36,20 @@ def test_sim_seeds(request):
     assert len(seeds) == 1 or all(totals.values()), f"a fault never happened in {len(seeds)} seeds: {dict(totals)}"
 
 
+def test_full_queue_drains():
+    """G12, D15: with room for 2 jobs and 20 bytes, enqueues are refused in every seed. Acks, nacks and expiry
+    are never refused, so every run still drains, with no rule broken."""
+    totals = Counter()
+    for case, seed in enumerate(range(100), 1):
+        sim = run(seed, full=True)
+        bad = check(sim.history, sim.cfg)
+        assert not bad, f"case {case}: seed {seed}: " + "; ".join(bad[:5])
+        assert all(job.state == DEAD for job in sim.engine.state.jobs.values()), f"case {case}: seed {seed}: not drained"
+        assert sim.counts["busy"] > 0, f"case {case}: seed {seed}: the queue was never full"
+        totals.update(sim.counts)
+    print(f"\nSIM full queue: 100 seeds, {dict(totals)}")
+
+
 def test_same_seed_same_history_under_another_hash_seed():
     outputs = []
     for hash_seed in ("0", "987654"):
@@ -41,9 +58,10 @@ def test_same_seed_same_history_under_another_hash_seed():
                                 capture_output=True, text=True, check=True)
         outputs.append(result.stdout)
     assert outputs[0] == outputs[1]
-    # Pinned, so that DET also fails when every run changes the same way. Same on Python 3.10.4 and 3.15.2.
+    # Pinned, so that DET also fails when every run changes the same way. Same on Python 3.10.4, 3.14.0 and 3.15.2.
+    # Changed on purpose in M3, when the simulation got small segments (DESIGN.md 11.3).
     assert [line.split()[0][:16] for line in outputs[0].splitlines()] == [
-        "b390c31c30da88d3", "22033c6c231f1df1", "4083f342ef8ff08e"]
+        "8b1f4f2cb3f5a393", "3753626dbf6af433", "e5d7f7ed4543b707"]
     assert outputs[0].split()[0] == history_hash(run(3).history)
 
 
@@ -64,3 +82,34 @@ def test_core_reads_no_clock_and_uses_no_randomness_or_io():
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id not in ("set", "frozenset", "id", "hash", "open", "__import__", "eval", "exec"), \
                     f"{name}: {node.func.id}()"
+
+
+def test_restart_check_sees_a_lost_committed_record(monkeypatch):
+    """The first check at each SIM restart must see a recovery that ends one record before the last commit that
+    returned. A disk outside the model drops the last record of the log once per run, at its first crash."""
+    crash_random = SimDisk.crash_random
+
+    def lossy(disk, rng):
+        after = crash_random(disk, rng)
+        files = {name: after.read(name) for name in after.names()}
+        name = max(name for name in files if name.startswith("seg-"))
+        data, lsn = files[name], decode_header(files[name])
+        batches, off = [], SEG_HEADER.size
+        while lsn is not None and (got := decode_batch(data, off, lsn)):
+            batches.append((off, lsn, got[0]))
+            lsn, off = lsn + len(got[0]), got[1]
+        if batches and not dropped:
+            start, first, records = batches[-1]
+            files[name] = data[:start] + (encode_batch(first, records[:-1]) if len(records) > 1 else b"")
+            dropped.append(name)
+        return SimDisk(files)
+
+    monkeypatch.setattr(SimDisk, "crash_random", lossy)
+    for seed in range(20):
+        dropped = []
+        try:
+            run(seed)
+        except AssertionError as e:
+            assert "recovered to LSN" in str(e), e
+            return
+    raise AssertionError("no seed lost a committed record")

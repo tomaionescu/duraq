@@ -22,6 +22,7 @@ ops = st.lists(st.one_of(
     st.tuples(st.just("unlink"), names),
     st.tuples(st.just("sync"), names),
     st.tuples(st.just("sync_dir")),
+    st.tuples(st.just("rename"), names, names),
 ), max_size=30)
 
 
@@ -131,3 +132,21 @@ def test_disk_can_be_used_after_close(tmp_path):
     disk.sync("a")
     disk.close()
     assert disk.read("a") == b"xy"
+
+
+def test_rename_keeps_the_open_descriptor(tmp_path):
+    """After a rename the file is still written and synced through the descriptor that wrote it."""
+    disk = RealDisk(str(tmp_path), sync="fsync")
+    disk.create("t")
+    disk.append("t", b"x")
+    fd = disk.fds["t"]
+    disk.create("s")
+    replaced = disk.fds["s"]
+    disk.rename("t", "s")  # replaces s, whose descriptor is closed
+    assert disk.fds == {"s": fd}
+    with pytest.raises(OSError):
+        os.fstat(replaced)
+    disk.append("s", b"y")
+    disk.sync("s")
+    disk.close()
+    assert disk.names() == ["s"] and disk.read("s") == b"xy"

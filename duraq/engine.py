@@ -9,10 +9,10 @@ import heapq
 from dataclasses import dataclass
 
 from duraq.disk import Disk
-from duraq.recovery import recover
+from duraq.recovery import compact, recover
 from duraq.state import (DEAD, DEAD_RECORD, ENQUEUE, JOB_ID, LEASE, LEASED, READY, RETRY, R_ACK, R_DEAD,
                          R_DROP, R_ENQUEUE, R_LEASE, R_RETRY, Job, State)
-from duraq.wal import Wal
+from duraq.wal import SEG_HEADER, Wal
 
 MAX_PAYLOAD = 64 * 1024
 MAX_KEY = 64
@@ -29,10 +29,13 @@ class Config:
     max_jobs: int = 100_000
     max_bytes: int = 64 * 1024 * 1024
     max_leased: int = 10_000
+    segment_bytes: int = 16 * 1024 * 1024
 
 
 class Engine:
     def __init__(self, state: State, wal: Wal, cfg: Config) -> None:
+        if cfg.segment_bytes <= SEG_HEADER.size:
+            raise ValueError("segment_bytes must exceed the 24-byte segment header")
         self.state, self.wal, self.cfg = state, wal, cfg
         # ready holds (ready_at, job_id), one entry per READY job. leases holds (deadline, job_id, attempt)
         # and keeps entries of leases that ended by ack or nack until their deadline passes.
@@ -143,11 +146,18 @@ class Engine:
                                   "bytes": self.state.bytes})
 
     def commit(self) -> int:
-        """One batch, one append, one sync. Returns durable_lsn. Any OSError must end the process."""
-        return self.wal.commit()
+        """One batch, one append, one sync. Then roll the segment if it is full (DESIGN.md 7.4), and after
+        a roll compact if the sealed segments hold max(segment_bytes, 2 * snapshot bytes) or more (7.5).
+        Returns durable_lsn. Any OSError must end the process."""
+        durable = self.wal.commit()
+        if self.wal.size >= self.cfg.segment_bytes:
+            self.wal.roll()
+            if self.wal.sealed >= max(self.cfg.segment_bytes, 2 * self.wal.snap_bytes):
+                compact(self.wal.disk, self.state, self.wal)
+        return durable
 
 
 def open_engine(disk: Disk, cfg: Config) -> Engine:
-    """Recover the log into a new State and return an Engine at its end."""
+    """Recover the snapshot and the log into a new State and return an Engine at the end of the log."""
     state = State()
-    return Engine(state, recover(disk, state.apply), cfg)
+    return Engine(state, recover(disk, state.apply, state.decode), cfg)

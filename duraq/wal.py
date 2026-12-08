@@ -111,7 +111,11 @@ def _valid_batch_from(data: bytes, off: int, lsn: int) -> bool:
 
 
 class Wal:
-    """Buffers records and writes them as one batch with one append and one sync."""
+    """Buffers records and writes them as one batch with one append and one sync.
+
+    It also counts the bytes of the files on disk, for segment roll and compaction (DESIGN.md 7.4, 7.5).
+    Recovery sets these counts for an existing log.
+    """
 
     def __init__(self, disk: Disk, segment: str, next_lsn: int) -> None:
         self.disk = disk
@@ -121,6 +125,9 @@ class Wal:
         self.pending: list[tuple[int, bytes]] = []
         self.pending_bytes = 0
         self.failed = False  # an append or sync raised; the file state is unknown
+        self.size = SEG_HEADER.size  # bytes in the active segment
+        self.sealed = 0  # bytes in the other segments
+        self.snap_bytes = 0  # bytes in the last snapshot
 
     def append(self, rtype: int, payload: bytes) -> int:
         """Buffer one record and return its LSN. Nothing is written yet."""
@@ -141,13 +148,31 @@ class Wal:
         The Wal refuses every later commit, so a caller that retries cannot acknowledge the batch.
         """
         if self.failed:
-            raise OSError("an earlier commit failed; the process must exit")
+            raise OSError("an earlier commit or roll failed; the process must exit")
         if self.pending:
             self.failed = True
-            self.disk.append(self.segment, encode_batch(self.durable_lsn + 1, self.pending))
+            batch = encode_batch(self.durable_lsn + 1, self.pending)
+            self.disk.append(self.segment, batch)
             self.disk.sync(self.segment)
             self.failed = False
+            self.size += len(batch)
             self.pending = []
             self.pending_bytes = 0
             self.durable_lsn = self.last_lsn
         return self.durable_lsn
+
+    def roll(self) -> None:
+        """Seal the active segment and start a new one at the next LSN to commit (DESIGN.md 7.4).
+
+        A failed roll also stops every later commit: a new segment may exist and old records may not follow it.
+        """
+        lsn = self.durable_lsn + 1
+        name = seg_name(lsn)
+        self.failed = True
+        self.disk.create(name)
+        self.disk.append(name, encode_header(lsn))
+        self.disk.sync(name)
+        self.disk.sync_dir()
+        self.failed = False
+        self.sealed += self.size
+        self.segment, self.size = name, SEG_HEADER.size

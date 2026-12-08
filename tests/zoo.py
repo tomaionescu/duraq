@@ -22,10 +22,10 @@ ENTRIES = [
     ("Z2", "the batch CRC is not checked on recovery", "duraq/wal.py",
      "    if zlib.crc32(data[off + 8:end]) != crc:\n        return None\n", "", CE, "I2:"),
     ("Z3", "a torn tail is not truncated before new appends", "duraq/recovery.py",
-     "                disk.truncate(name, end)\n                disk.sync(name)\n", "                pass\n", CE,
+     "        disk.truncate(segments[-1], end)\n        disk.sync(segments[-1])\n", "        pass\n", CE,
      "invalid batch followed by a valid batch"),
     ("Z4", "recovery truncates at any bad batch (no later-batch check)", "duraq/recovery.py",
-     "            if later:\n", "            if False:\n", "tests/test_flip.py::test_flip_every_bit",
+     "(later or i < len(segments) - 1)", "(i < len(segments) - 1)", "tests/test_flip.py::test_flip_every_bit",
      "want ('Corruption'"),
     ("Z5", "no sync_dir after creating the segment", "duraq/recovery.py",
      "        disk.sync_dir()\n", "", CE, "I1:"),
@@ -60,6 +60,31 @@ ENTRIES += [
      "        while self.leases and self.leases[0][0] <= now:\n",
      "        while self.leases and self.leases[0][0] <= now + 1000:\n", SIM, "H9:"),
 ]
+CC = "tests/test_crash_compact.py::test_ce_compaction_workload"
+ENTRIES += [
+    ("Z14", "snapshot renamed before it is synced", "duraq/recovery.py",
+     "    disk.sync(tmp)\n    disk.rename(tmp, name)\n", "    disk.rename(tmp, name)\n    disk.sync(name)\n", CC,
+     "bad snapshot header"),
+    ("Z15", "segments unlinked before the snapshot rename is durable", "duraq/recovery.py",
+     "    disk.rename(tmp, name)\n    disk.sync_dir()\n", "    disk.rename(tmp, name)\n", CC,
+     "gap: the log starts after the snapshot"),
+    ("Z16", "idempotency keys missing from the snapshot", "duraq/state.py",
+     "        self.keys = {key: job_id for job_id, key in ids}\n", "", SIM, "H7:"),
+    ("Z17", "replay applies the record at the snapshot LSN again", "duraq/recovery.py",
+     "            if lsn > snap_lsn:\n", "            if lsn >= snap_lsn:\n", CC, "is not in state"),
+    ("Z18", "no sync_dir after a roll", "duraq/wal.py",
+     "        self.disk.sync(name)\n        self.disk.sync_dir()\n", "        self.disk.sync(name)\n", CC,
+     "gap: the segment starts at LSN"),
+    ("Z19", "admission is checked after apply", "duraq/engine.py",
+     "        if (len(self.state.jobs) >= self.cfg.max_jobs\n"
+     "                or self.state.bytes + len(payload) + len(key) > self.cfg.max_bytes):\n"
+     "            return self._reply(\"BUSY\")\n"
+     "        job_id = self._write(R_ENQUEUE, ENQUEUE.pack(now, len(key)) + key + payload)\n",
+     "        job_id = self._write(R_ENQUEUE, ENQUEUE.pack(now, len(key)) + key + payload)\n"
+     "        if len(self.state.jobs) > self.cfg.max_jobs or self.state.bytes > self.cfg.max_bytes:\n"
+     "            return self._reply(\"BUSY\")\n",
+     "tests/test_engine.py::test_bad_request_and_busy_write_nothing", "assert ('BUSY', None) == ('OK', 1)"),
+]
 if sys.platform == "darwin":
     # Not catchable in simulation; only the spy test sees it, and only on macOS.
     ENTRIES.append(("Z0", "RealDisk.sync uses plain fsync", "duraq/disk.py",
@@ -79,7 +104,8 @@ def run_entry(entry) -> tuple[bool, str]:
         if source.count(old) != 1:
             raise ValueError(f"{entry[0]}: old_text occurs {source.count(old)} times in {file}")
         path.write_text(source.replace(old, new))
-        result = subprocess.run([sys.executable, "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider", test],
+        result = subprocess.run([sys.executable, "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider",
+                                 "--hypothesis-profile=zoo", test],
                                 cwd=tmp, capture_output=True, text=True)
     # Exit code 1 means a test failed. 2 or more is a usage or collection error, not a catch.
     # The reason must appear too, so a typo or an unrelated error in the copy is not a catch.

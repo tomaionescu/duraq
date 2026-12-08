@@ -9,10 +9,10 @@ from simdisk import Crash, SimDisk
 
 
 def enumerate_crashes(workload: Callable[[SimDisk], Iterable], check: Callable[[SimDisk, list], None],
-                      start: dict[str, bytes] | None = None) -> int:
+                      start: dict[str, bytes] | None = None, subsets: bool = False) -> int:
     """Run workload on a disk holding start (default empty) once to count its N disk operations.
     Then for each k in 0..N, run it again, crash after operation k, and call
-    check(state, acked) for every state from crash_states(). acked holds what the
+    check(state, acked) for every state from crash_states(subsets). acked holds what the
     workload yielded before the crash. Returns the number of crash states checked.
     """
     disk = SimDisk(start)
@@ -28,7 +28,7 @@ def enumerate_crashes(workload: Callable[[SimDisk], Iterable], check: Callable[[
                 acked.append(item)
         except Crash:
             pass
-        for label, state in disk.crash_states():
+        for label, state in disk.crash_states(subsets):
             checked += 1
             try:
                 check(state, acked)
