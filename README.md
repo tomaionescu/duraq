@@ -125,7 +125,7 @@ That is 200 seeds, 411,519 events, 2,946 server crashes, 6,937 jobs, 64,756 clie
 
 `uv run python bench/sim_bench.py --runs 1 --seeds 10000` ran seeds 0 to 9,999 the same way, with the checker, in 23.8 s: 20,669,135 events, 151,664 server crashes (7,970 with unsynced records), 350,440 jobs, no rule broken. It writes `bench/results/b8-DATE.json`; the file in the repository is the 200-seed run of B8 below. The histories of seeds 3, 11 and 42 had the same hashes on Python 3.10.4 and 3.15.2 (`PYTHONPATH=. uv run --python 3.10 python tests/sim.py 3 11 42`), and DET pins them.
 
-CI is configured in `.github/workflows/ci.yml` (Ubuntu and macOS, Python 3.10, 3.14 and 3.15). It has not run yet, so M1's done-condition 6 (CI green) is open. On Linux, `RealDisk` uses `os.fsync` and the Z0 entry is skipped.
+CI is configured in `.github/workflows/ci.yml` (Ubuntu and macOS, Python 3.10, 3.14 and 3.15). Its first run, on 2026-12-08, passed on all six jobs. On Linux, `RealDisk` uses `os.fsync` and the Z0 entry is skipped.
 
 ## Bug zoo
 
