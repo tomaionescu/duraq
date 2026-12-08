@@ -1,0 +1,986 @@
+# duraq: design
+
+Status: milestone M1 is built (the log, recovery, the simulated disk, crash enumeration, the zoo Z0 to Z6, benchmarks B0 and B1). Its done-condition 6 (CI green on macOS and Ubuntu) is open, because CI has not run yet. M2 to M6 are design only. Where M1 as built differs from this text, section 11.1 says what changed and why. Measured numbers are the informal measurements in section 1.1 and the B0, B1 and test-cost results in README.md, each with its command. Every other number is a limit, a budget or a prediction, and is labelled as such.
+
+## Summary
+
+duraq is a single-node durable job queue written in Python with the standard library only. It owns its storage: an append-only write-ahead log with checksummed batches, group commit, torn-write detection and recovery. Queue state (jobs, leases, retries, dead letters, idempotency keys) is a deterministic state machine rebuilt by replaying that log. The main work of the project is the testing: a simulated disk with a written power-loss model, a test that crashes the system after every I/O step, a seeded simulation with a history checker, and a set of planted bugs that the tests must catch. Every guarantee in section 3 is tied to a named test in section 9. Durability claims hold under the simulated disk model. They are not verified against real power loss, because that cannot be produced on the development laptop.
+
+```
+ client / worker                         simulator (tests)
+       |  TCP (M4)                             |  seeded events, simulated clock
+       v                                       v
+   server.py  ------------------------->  Engine  (policy: admission, which job
+   (one thread, selectors loop)             |      to lease, backoff, dead-letter)
+                                            |
+                      append(record)        |        apply(record)
+                 +--------------------------+--------------------------+
+                 v                                                     v
+               Wal  (batches, group commit)                     State  (no clock,
+                 |                                                      no config,
+                 v                                                      no I/O)
+          Disk interface
+           /          \
+     RealDisk        SimDisk (tests)
+   (F_FULLFSYNC)   (crash model, crash points, fault injection)
+
+   recovery.py:  files on Disk  ->  State + Wal      (also: snapshot, compaction)
+```
+
+One rule shapes the code: the core does no I/O and reads no clock. Disk is an interface. Time is an argument. There are no threads and no randomness in the core. The real server and the simulator drive the same `Engine`.
+
+---
+
+## 1. Context
+
+### 1.1 Measured facts
+
+Measured on the development laptop (MacBook, Apple silicon, macOS), informally, before this design. Benchmark B0 (section 10) republished the sync costs on 2026-12-08 with raw samples (README.md, `bench/results/b0-2026-12-08.json`, `python bench/sync_bench.py`): plain `fsync` p50 23 to 87 µs and `F_FULLFSYNC` p50 3.0 to 3.8 ms, depending on the write size (4 KiB to 1 MiB). The table below is the earlier measurement and is kept as it was.
+
+| Fact | Value |
+|---|---|
+| `fsync()` median | about 47 microseconds |
+| `fcntl(F_FULLFSYNC)` median | about 4.9 milliseconds |
+| Durable syncs per second that follow from it | about 200 |
+| Trivial Python event loop | about 2.6 to 3.6 million events per second |
+| Less trivial event-loop model | about 1.6 million events per second |
+
+Consequences:
+
+- On macOS only `F_FULLFSYNC` asks the drive to flush. Plain `fsync` does not. So one durable sync per request caps the queue near 200 requests per second. Batching is forced.
+- Killing a process does not lose page-cache data. A kill test cannot find a missing sync. Real power loss cannot be produced on this laptop. Missing-sync bugs are therefore tested in simulation only.
+- Python garbage-collection pauses near 100 ms are reported during heap growth. This is not measured here yet (benchmark B7).
+
+### 1.2 Goals
+
+1. A single-node durable job queue whose only storage is its own log and snapshot files.
+2. Every guarantee is numbered and has a named test that can fail.
+3. A test harness that is shown to fail: each planted bug must be caught, and the table of results is published, including bugs that are not caught.
+4. Published numbers always name the sync call, the sample count and the percentiles.
+5. Small enough to explain line by line. Budget: about 1,700 lines of source and about 800 lines of test harness, under 2,500 together (planned, checked by a script in CI).
+
+### 1.3 Non-goals
+
+- Exactly-once delivery. Ordering of any kind.
+- Several queues per data directory (run one process per queue), priorities, delayed enqueue, lease extension, long-poll.
+- Consensus, leader election, automatic failover.
+- Repairing corrupted data. It is only detected.
+- Backlogs larger than memory.
+- Authentication, TLS, Windows.
+- Speed compared with systems written in C, Go or Rust.
+- Any claim about real power loss.
+
+---
+
+## 2. Failure model
+
+"Crash" below means any disk state that this model allows after a stop.
+
+| Failure | Status | How |
+|---|---|---|
+| Process killed at any point, including during recovery and compaction | Handled. Tested in simulation and with a real kill loop (M4) | Recovery, section 7.1. The kill loop tests recovery logic only |
+| Power loss | Handled in design. **Simulated only** | SimDisk crash model below |
+| `write` or `sync` returns an error | Fail-stop. The process exits and sends nothing. The sync is never retried. **Simulated only** | Section 7.2 step 5 |
+| Bit flip in synced data | **Detected only**, simulated only | Checksums. The server refuses to start. One stated gap: damage with no intact batch after it is truncated (G4) |
+| Disk full | Fail-stop like any write error. Restart recovers. No reserve is kept | Stated limit |
+| Worker crash, worker paused longer than its lease, duplicate or late ack | Handled | Leases and attempt numbers |
+| Client retry, lost reply | Handled | Idempotency key; stale attempt gets `STALE` |
+| Wall clock jumps forward | Leases expire early. Extra deliveries, which at-least-once allows | Simulated |
+| Wall clock jumps backward | The server uses `max(wall, last_now)` within one run. After a restart, leases may expire late | Simulated |
+| Network loss, delay, duplication, reordering, partition (M4 onward) | Handled by client retry with key. Simulated. A real partition is exercised only by the outside checker (M5) | |
+| A drive that reports a flush it did not do; misdirected writes; old blocks reappearing; corruption that keeps a valid CRC-32; memory corruption; hostile clients; an operator who promotes both nodes; unsynced bytes that happen to form a batch with a valid CRC | **Out of scope** | Stated in the README |
+
+### 2.1 The simulated disk model
+
+This model is an assumption about the file system and the drive. It is chosen to be more hostile than the documented behaviour it is based on (section 14), except after a failed sync (last bullet).
+
+- Bytes of a file that were covered by a returned `sync` survive intact.
+- Each operation on a file since its last `sync` (an append or a truncate) is pending. After a crash:
+  - any prefix of the pending operations may have been applied;
+  - the next pending append may be partly present, cut at any byte;
+  - the missing part of that append may be absent, or present as zeros, or present as garbage (the file length may be anything between the synced and the written length);
+  - any 512-byte sector inside a pending append may be garbage while later bytes are present;
+  - an earlier pending append may be garbage while a later one is present.
+  - Garbage never contains a segment header or a batch whose CRC matches. A stale valid batch from an old file counts as an old block reappearing, which is out of scope. Recovery step 7 depends on this (7.1).
+- Directory operations (create, unlink, rename) are durable only after `sync_dir`. After a crash, a prefix of the unsynced directory operations survives, in issue order. A random-subset variant is sampled by seed.
+- Syncing a file does not make its directory entry durable.
+- A `sync` that returns an error discards that file's pending operations. This models a kernel that drops dirty pages after a failed flush. It is not what Linux ext4 does: there the failed pages stay readable and are marked clean, so a second write and sync of the same batch would succeed and write it twice. The model cannot show that case. `Wal` covers it instead: after a failed `append` or `sync` it refuses every later `commit` (11.1).
+
+---
+
+## 3. Guarantees
+
+Preconditions for all of them: sync mode `full` (the default), a disk that behaves within section 2, one server process per data directory.
+
+| # | Guarantee |
+|---|---|
+| G1 | **Durable enqueue.** If `enqueue` returned `OK(job_id)`, then after any number of crashes and recoveries the job is in exactly one of: ready, leased, dead, completed (acked, or dropped from the dead list by an operator). |
+| G2 | **Durable ack.** After `ack` returned `OK`, the job is never leased again. |
+| G3 | **Prefix recovery.** The recovered log is a prefix of the log as written, cut at a batch boundary. It contains every batch whose sync returned. No record is altered or invented. Recovering twice gives the same result as recovering once. |
+| G4 | **Corruption is reported, not hidden.** An invalid batch that is followed by any valid batch, a damaged header in a segment that holds data, or a damaged snapshot makes the server refuse to start, with file and offset. Stated limit: damage with no intact batch after it cannot be told from a torn write and is truncated without a report. This covers damage inside the last batch, and damage that starts earlier and reaches the last batch: every batch from the first damaged one is lost. FLIP checks single bit flips only. |
+| G5 | **Deterministic replay.** State is `fold(apply, records)`. Replaying the log gives the same canonical bytes as the live state. Snapshot plus the records after it gives the same bytes as a full replay. Replay does not depend on the clock or on configuration. |
+| G6 | **Crash-safe maintenance.** A crash at any I/O step of recovery, segment roll or compaction, followed by recovery, keeps G1 to G5. |
+| G7 | **One lease at a time (server view).** A job is leased again only after its previous lease ended: by a nack, or by expiry processed at or after the deadline on the server clock. Not guaranteed: that two workers never run the same job at once. A paused worker can outlive its lease. |
+| G8 | **Fencing.** Attempt numbers of a job are strictly increasing and never reused, including across crashes. An `ack` or `nack` whose attempt is not the current lease's attempt returns `STALE` and changes nothing. |
+| G9 | **At-least-once.** A job under G1 is never dropped silently. If the server stays up and workers keep leasing, it is eventually acked or dead. |
+| G10 | **Bounded attempts and backoff.** A job is leased at most `max_attempts` times. Then it is dead: kept, listable, never leased. Lease k+1 is not granted before (end of lease k) + `min(base * 2^(k-1), cap)`. |
+| G11 | **Idempotent enqueue.** Acknowledged enqueues with the same key return the same `job_id` and create one job, while the job is live or among the last 65,536 completed keyed jobs. Holds across crashes and compaction. |
+| G12 | **Admission.** Over a limit, `enqueue` returns `BUSY` and changes nothing. The limits of section 7.7 hold after every command. `ack`, `nack` and expiry are never refused for capacity. |
+| G13 | **Simulation determinism.** The same seed gives a byte-identical history, also under a different `PYTHONHASHSEED`. |
+| G14 | **Replicated durability (M6).** A reply implies the record is durable on the leader and on the follower. After a manual promote, the new leader holds every acknowledged record. |
+
+Explicit non-guarantees: no ordering; a lost `lease` reply uses up one attempt; `enqueue` without a key can create a second job on retry.
+
+---
+
+## 4. Architecture
+
+### 4.1 Rules
+
+- **Decide, then apply.** `Engine` holds all policy: admission, which job to lease, backoff, the dead-letter threshold. It writes records that describe outcomes. `State.apply` has no policy, no clock and no configuration. Replay calls only `apply`.
+- **Apply early, reply late.** A command is applied to memory at once and its records are buffered. Its reply is held until `wal.durable_lsn >= gate_lsn`, where `gate_lsn` is `wal.last_lsn` at the moment the reply was computed. This covers every reply, including `lease`, `STALE`, `BUSY` and `stats`. No client ever sees state that is not durable.
+- **One thread.** The server loop reads requests, runs them, commits one batch with one sync, and sends replies. Requests that arrive during the sync wait in socket buffers and form the next batch.
+- **Fail-stop.** Any `OSError` from the disk ends the process. Nothing is replied and nothing is retried.
+- **Determinism.** `state.py`, `engine.py`, `wal.py` and `recovery.py` import none of `time`, `random`, `os`, `socket`, `threading`. They never iterate a `set` and never use `id()` or `hash()`. A test checks the imports.
+
+### 4.2 Layout and line budget (planned)
+
+```
+duraq/
+  disk.py        Disk interface, RealDisk                         90   M1
+  wal.py         batch format, scan_segment, Wal                 220   M1
+  recovery.py    recover (M1), snapshot and compact (M3)         230   M1, M3
+  state.py       Job, State.apply, canonical encode/decode       200   M2
+  engine.py      Engine: policy, heaps, admission, commit        220   M2
+  protocol.py    wire frames                                      60   M4
+  server.py      selectors loop                                  200   M4
+  client.py      blocking client                                 130   M4
+  replica.py     follower stream, epochs, promote                250   M6
+  __main__.py    serve, inspect, promote                          80   M3-M6
+tests/
+  simdisk.py     simulated disk and crash model                  200   M1
+  crashenum.py   crash-point enumeration                         100   M1
+  zoo.py         planted-bug runner and table                     80   M1
+  sim.py         seeded scheduler, clock, actors                 220   M2
+  checker.py     history checker                                 220   M2
+  test_*.py      (not counted)
+bench/
+  sync_bench.py, wal_bench.py, ...   results/ holds raw JSON
+```
+
+### 4.3 Interfaces
+
+```python
+# disk.py: a flat directory. The only module that touches the OS.
+class Disk(Protocol):
+    def names(self) -> list[str]: ...
+    def read(self, name: str) -> bytes: ...               # whole file
+    def create(self, name: str) -> None: ...              # empty file; error if it exists
+    def append(self, name: str, data: bytes) -> None: ... # loops on short writes
+    def sync(self, name: str) -> None: ...                # F_FULLFSYNC on macOS, os.fsync elsewhere
+    def truncate(self, name: str, size: int) -> None: ...
+    def unlink(self, name: str) -> None: ...
+    def sync_dir(self) -> None: ...
+    def rename(self, old: str, new: str) -> None: ...     # added in M3
+
+class RealDisk:                                           # implements Disk
+    def __init__(self, root: str, sync: str = "full") -> None: ...
+        # "full" | "fsync" | "none". The last two exist for benchmarks only.
+    def close(self) -> None: ...                          # added in M1: closes the descriptors it keeps (11.1)
+
+# wal.py
+class Corruption(Exception): ...                          # carries file name and offset
+def seg_name(base_lsn: int) -> str: ...
+def encode_header(base_lsn: int) -> bytes: ...
+def decode_header(data: bytes) -> int | None: ...         # base_lsn, or None if invalid
+def encode_batch(first_lsn: int, records: list[tuple[int, bytes]]) -> bytes: ...
+def decode_batch(data: bytes, off: int, expect_lsn: int
+                 ) -> tuple[list[tuple[int, bytes]], int] | None: ...
+    # (records, next offset), or None if the bytes at off are not a valid batch
+def scan_segment(data: bytes, base_lsn: int
+                 ) -> tuple[list[tuple[int, int, bytes]], int, bool]: ...
+    # ((lsn, rtype, payload) in order, offset of first invalid byte,
+    #  True if a valid batch exists after that offset)
+
+class Wal:
+    last_lsn: int        # highest LSN handed out
+    durable_lsn: int     # highest LSN whose sync returned
+    pending_bytes: int
+    def __init__(self, disk: Disk, segment: str, next_lsn: int) -> None: ...
+    def append(self, rtype: int, payload: bytes) -> int: ...   # buffers only; returns the LSN
+    def commit(self) -> int: ...   # one batch, one disk.append, one disk.sync; returns durable_lsn
+
+# recovery.py
+def recover(disk: Disk, apply: Callable[[int, int, bytes], None]) -> Wal: ...
+    # M1 and M2. Calls apply(lsn, rtype, payload) for each recovered record.
+    # From M3 it loads the snapshot first and returns (State, Wal).
+def compact(disk: Disk, state: "State", wal: Wal) -> None: ...   # M3
+
+# state.py
+@dataclass(slots=True)
+class Job:
+    id: int; payload: bytes; key: bytes; state: int; attempts: int; time_ms: int
+    # time_ms is ready_at for READY and the deadline for LEASED
+
+class State:
+    jobs: dict[int, Job]
+    keys: dict[bytes, int]                 # live and recently completed keys -> job_id
+    done: deque[tuple[int, bytes]]         # completed (job_id, key), FIFO, at most 65,536
+    def apply(self, lsn: int, rtype: int, payload: bytes) -> None: ...
+        # raises Corruption if a record contradicts the state
+    def encode(self, last_lsn: int) -> bytes: ...          # canonical snapshot bytes
+    @staticmethod
+    def decode(data: bytes) -> tuple["State", int]: ...
+
+# engine.py: every method returns (reply, gate_lsn)
+class Engine:
+    def __init__(self, state: State, wal: Wal, cfg: Config) -> None: ...  # rebuilds the heaps
+    def enqueue(self, payload: bytes, key: bytes, now: int) -> tuple[Reply, int]: ...
+    def lease(self, n: int, lease_ms: int, now: int) -> tuple[Reply, int]: ...
+        # Reply holds a list of (job_id, attempt, deadline_ms, payload)
+    def ack(self, job_id: int, attempt: int) -> tuple[Reply, int]: ...
+    def nack(self, job_id: int, attempt: int, now: int) -> tuple[Reply, int]: ...
+    def dead_list(self) -> tuple[Reply, int]: ...
+    def dead_drop(self, job_id: int) -> tuple[Reply, int]: ...
+    def stats(self) -> tuple[Reply, int]: ...
+    def tick(self, now: int) -> int | None: ...   # expire leases; returns the next deadline
+    def commit(self) -> int: ...                  # wal.commit, then roll or compact if due (M3)
+```
+
+Statuses: `OK`, `DUP`, `BUSY`, `STALE`, `GONE`, `BAD_REQUEST`, and `NOT_LEADER` from M6.
+
+Identifiers: `job_id` is the LSN of the job's ENQUEUE record. The fencing token is the job's attempt number.
+
+---
+
+## 5. Data formats
+
+All integers are little-endian and packed with `struct`. The checksum is `zlib.crc32`. Times are milliseconds since the Unix epoch, `u64`. LSNs start at 1 and are never reused.
+
+### 5.1 Files
+
+| Name | Meaning |
+|---|---|
+| `seg-<base_lsn, 20 digits>.log` | Log segment. The highest `base_lsn` is the active one. Others are sealed and never change. |
+| `snap-<last_lsn, 20 digits>.snap` | Snapshot of the state after every record up to `last_lsn` (M3). |
+| `*.tmp` | Snapshot in progress. Removed at recovery. |
+
+### 5.2 Segment header: 24 bytes, `<8sHHQI`
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `DURAQSEG` |
+| 8 | 2 | version = 1 |
+| 10 | 2 | reserved = 0 |
+| 12 | 8 | `base_lsn`: LSN of the first record in this file |
+| 20 | 4 | `header_crc` = crc32(bytes 0..20) |
+
+### 5.3 Batch: the unit of write, sync and recovery
+
+Header, 24 bytes, `<4sIIIQ`:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `DQB1` |
+| 4 | 4 | `crc` = crc32(bytes 8..24 of the header + body) |
+| 8 | 4 | `body_len` (1 to 4 MiB) |
+| 12 | 4 | `count` (at least 1) |
+| 16 | 8 | `first_lsn` |
+
+Body: `count` records, each `rtype u8 | len u32 | payload[len]`. Record i has LSN `first_lsn + i`.
+
+A batch is valid if and only if all of these hold:
+
+1. the magic matches;
+2. `1 <= body_len <= 4 MiB`, and header plus body fit inside the file;
+3. `crc` matches;
+4. `count >= 1`, and the records parse to exactly `count` records and exactly `body_len` bytes, each with `rtype != 0`;
+5. `first_lsn` equals the expected next LSN.
+
+A batch never spans two segments. The engine stops adding commands to a batch once `pending_bytes` reaches `max_batch_bytes` (1 MiB). One record is at most 64 KiB plus a small header, so a body stays under 4 MiB. `Wal.append` asserts it.
+
+### 5.4 Record types
+
+| Type | Name | Payload | `apply` |
+|---|---|---|---|
+| 1 | ENQUEUE | `now_ms u64, key_len u8, key, payload (rest)` | Create job with `id = lsn`, READY, `time_ms = now_ms`, `attempts = 0`. If the key is not empty, `keys[key] = lsn`. |
+| 2 | LEASE | `job_id u64, attempt u32, deadline_ms u64` | Require READY and `attempt == attempts + 1`. Set LEASED, `attempts = attempt`, `time_ms = deadline_ms`. |
+| 3 | ACK | `job_id u64` | Require LEASED. Remove the job. If it has a key, push `(job_id, key)` on `done`; if `done` is longer than 65,536, pop the oldest and delete its key if it still maps to that job. |
+| 4 | RETRY | `job_id u64, ready_at_ms u64, reason u8` (0 nack, 1 timeout) | Require LEASED. Set READY, `time_ms = ready_at_ms`. |
+| 5 | DEAD | `job_id u64, reason u8` | Require LEASED. Set DEAD. |
+| 6 | DROP | `job_id u64` | Require DEAD. Remove the job; key handled as in ACK. |
+| 7 | EPOCH (M6) | `epoch u32` | Set `state.epoch`. |
+
+A record whose requirement fails during replay raises `Corruption`: the log contradicts itself.
+
+### 5.5 Snapshot (M3)
+
+Header, 48 bytes, `<8sHHIQIIIQI`:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `DURAQSNP` |
+| 8 | 2 | version = 1 |
+| 10 | 2 | reserved = 0 |
+| 12 | 4 | `body_crc` = crc32(body) |
+| 16 | 8 | `last_lsn` |
+| 24 | 4 | `epoch` (0 until M6) |
+| 28 | 4 | `job_count` |
+| 32 | 4 | `done_count` |
+| 36 | 8 | `body_len` |
+| 44 | 4 | `header_crc` = crc32(bytes 0..44) |
+
+Body: `job_count` job entries sorted by `job_id`, then `done_count` done entries in FIFO order.
+
+- Job entry: `job_id u64 | state u8 (0 ready, 1 leased, 2 dead) | attempts u32 | time_ms u64 | key_len u8 | payload_len u32 | key | payload`. 26 fixed bytes.
+- Done entry: `job_id u64 | key_len u8 | key`.
+
+The encoding is canonical: equal states give equal bytes. Tests compare states by comparing these bytes. The engine's heaps are not stored. They are rebuilt from the job table. No pickle is used: it is not canonical and not safe to load.
+
+### 5.6 Wire frame (M4)
+
+`u32 total_len | u16 header_len | header (UTF-8 JSON) | payload bytes`.
+
+- Request header: `{"id": 7, "op": "enqueue", "key": "order-17"}`.
+- Reply header: `{"id": 7, "status": "OK", "job_id": 4821}`.
+- Ops: `enqueue`, `lease`, `ack`, `nack`, `dead_list`, `dead_drop`, `stats`.
+- A `lease` reply lists `job_id`, `attempt`, `lease_ms` and `payload_len` per job in the header and concatenates the payloads. Lease time is relative because client clocks differ.
+- Replies on one connection come back in request order. Requests may be pipelined. That is how one client gets batching.
+- A frame larger than 64 KiB payload plus 64 KiB header gets `BAD_REQUEST` and the connection is closed.
+
+---
+
+## 6. Client-visible semantics
+
+| Operation | Success | Other replies |
+|---|---|---|
+| `enqueue(payload, key?)` | `OK(job_id)`; `DUP(job_id)` if the key is known | `BUSY`, `BAD_REQUEST` |
+| `lease(n, lease_ms)` | list of `(job_id, attempt, lease_ms, payload)`, possibly empty | |
+| `ack(job_id, attempt)` | `OK` | `STALE` (the job exists, wrong attempt or not leased), `GONE` (no such job) |
+| `nack(job_id, attempt)` | `OK(retry)` or `OK(dead)` | `STALE`, `GONE` |
+| `dead_list()` | dead jobs with payloads | |
+| `dead_drop(job_id)` | `OK` | `STALE`, `GONE` |
+
+Retrying after a timeout or a lost connection:
+
+| Operation with unknown outcome | Safe to retry | What the retry returns |
+|---|---|---|
+| `enqueue` with key | Yes | `DUP` with the same `job_id` |
+| `enqueue` without key | No. It may create a second job | The client library generates a key by default |
+| `ack` | Yes | `GONE` means the first ack landed |
+| `nack` | Yes | `STALE` or `GONE` means the first one landed |
+| `lease` | Nothing to retry | The jobs come back after `lease_ms`. One attempt is used up |
+
+To protect an external system, a worker passes `(job_id, attempt)` with its write. The external system rejects an attempt lower than the highest it has seen for that job. G8 makes this correct.
+
+---
+
+## 7. Algorithms
+
+### 7.1 Recovery
+
+Steps 2, 3 and 4 are no-ops before M3 (no snapshot, one segment).
+
+1. List names. Unlink every `*.tmp`.
+2. Take the snapshot with the highest `last_lsn`. Verify both CRCs. If it fails, raise `Corruption`: a snapshot gets its final name only after its sync, so under the model it cannot be torn. Unlink lower snapshots. Call its LSN S (0 if there is none).
+3. Sort segments by `base_lsn`. Unlink every segment whose successor has `base_lsn <= S + 1` (this finishes an interrupted compaction).
+4. If a segment remains and the first one has `base_lsn > S + 1`, raise `Corruption` (gap).
+5. Check each segment header. For the last segment only: a bad header with file size at most 24 bytes is a torn creation; unlink it and treat the previous segment as last. A bad header anywhere else, or on a file longer than 24 bytes, raises `Corruption`.
+6. Scan each segment with `scan_segment`. Apply records with LSN greater than S. Between segments, require `next.base_lsn == last LSN so far + 1`.
+7. At the first invalid batch, at offset X:
+   - in a segment that is not the last: raise `Corruption(file, X)`;
+   - in the last segment, if a valid batch with `first_lsn >=` the expected LSN exists after X (search for `DQB1` with `bytes.find`, then validate): raise `Corruption(file, X)`. Do not truncate;
+   - otherwise it is a torn tail: truncate the segment to X and sync it.
+8. If the log ends below S, raise `Corruption`.
+9. If no segment remains, create one with `base_lsn = next_lsn`: `create`, append the header, `sync`, `sync_dir`.
+10. Return a `Wal` at the validated end with `durable_lsn = last_lsn`.
+
+Why step 7 is sound. A batch is written with one `append` and then synced. Batch N+1 is written only after the sync for batch N returned. A new segment is created only after the last batch of the old one was synced. So under the model only the last batch of the log can be torn, and a valid batch after an invalid one proves the invalid one was once durable. That is corruption. This rests on the model's rule that garbage never forms a batch with a valid CRC (2.1). If it did, recovery could accept an invented record or refuse a legal state.
+
+Known limits of step 7:
+
+- Damage with no intact batch after it is truncated (the G4 limit). That includes damage that starts before the last batch and reaches it.
+- If a torn last batch carries a payload that contains a complete valid batch with `first_lsn` at or above the expected LSN, recovery refuses to start. This is a refusal, not data loss. Any payload that contains a copy of a batch with a high enough LSN is enough, for example a job that carries a copy of another queue's log. Crash enumeration produces it when such a payload is in the workload.
+- The search costs one CRC per `DQB1` candidate whose claimed body fits in the file. A crafted torn tail of fake batch headers, each claiming a body that runs to the end of the file, makes it quadratic in the tail's size. Measured with the command below (Python 3.15.2, this laptop): 256 KiB 0.06 s, 1 MiB 0.82 s, 2 MiB 3.2 s, 4095 KiB 12.58 s. A CRC over the batch header fields alone would let recovery trust `body_len` and skip the bytes of a torn batch. That removes this cost and the refusal above, but changes the format of 5.3. Not done in M1.
+
+```
+uv run --no-project python -c "
+import struct, time
+from duraq.wal import encode_header, scan_segment
+k = 1024 * 1024 // 24  # 1 MiB of fake batch headers
+tail = b''.join(b'DQB1' + struct.pack('<IIIQ', 0, 24 * (k - i - 1), 1, 1) for i in range(k))
+t = time.perf_counter(); scan_segment(encode_header(1) + tail, 1); print(time.perf_counter() - t)"
+```
+
+### 7.2 Group commit (one loop iteration)
+
+1. Wait for requests with a timeout equal to the time until the earliest lease deadline (`engine.tick` returns it).
+2. Read ready sockets. Take complete requests in arrival order until `max_batch_records` is reached or `wal.pending_bytes >= max_batch_bytes`. Leave the rest in the buffers.
+3. `now = max(wall_clock_ms, last_now)`. Call `engine.tick(now)`.
+4. For each request call the engine method. It decides, appends records with `wal.append`, applies them to `State`, and returns `(reply, gate_lsn)`. Hold the reply.
+5. `engine.commit()`: if anything is pending, encode one batch, one `disk.append`, one `disk.sync`. On any `OSError`: log it and `os._exit(70)`. Send nothing. Never retry the sync.
+6. Send every held reply with `gate_lsn <= durable_lsn`, in request order per connection.
+7. From M3: roll the segment if it is full (7.4), then compact if due (7.5).
+
+There is no commit timer. Whatever arrives during one sync forms the next batch, so batch size follows load.
+
+In tests there is no loop. A test calls engine methods, then `commit`, and treats a reply as sent only after `commit` returned. The crash enumerator can stop between the `append` and the `sync` because they are separate disk operations.
+
+### 7.3 Lease, expiry, ack
+
+The engine keeps two heaps: `ready` of `(ready_at, job_id)` and `leases` of `(deadline, job_id, attempt)`. Both use lazy deletion: an entry is ignored unless it matches the job's current state. A heap is rebuilt when it is longer than twice the live count plus 1,024.
+
+`tick(now)`:
+1. While the top of `leases` has `deadline <= now`: pop it. Skip it if the job is gone, not LEASED, or on another attempt.
+2. If `job.attempts >= max_attempts`: write DEAD(reason = timeout).
+3. Otherwise write RETRY(`ready_at = now + backoff(attempts)`, reason = timeout).
+4. Return the next deadline, or `None`.
+
+`backoff(k) = min(base * 2^(k-1), cap)`. Defaults: 1 s and 5 min. No jitter.
+
+`lease(n, lease_ms, now)`:
+1. While fewer than n are taken, `leased < max_leased`, and the top of `ready` has `ready_at <= now`: pop; skip if stale; write LEASE(`job_id, attempts + 1, now + lease_ms`).
+2. The reply is gated like every other reply. The LEASE record is durable before the worker sees the job.
+
+`ack(job_id, attempt)`: if the job is LEASED on that attempt, write ACK. Otherwise `STALE` or `GONE`. `ack` does not look at the clock: a lease ends when its RETRY or DEAD record is written, not when the deadline passes. A late ack that arrives before the expiry is processed succeeds.
+
+`nack(job_id, attempt, now)`: the same test, then step 2 or 3 of `tick` with reason = nack.
+
+`enqueue(payload, key, now)`: if the key is in `keys`, reply `DUP` with that `job_id`. Otherwise check admission (7.7); `BUSY` on failure; otherwise write ENQUEUE.
+
+`dead_drop(job_id)`: if the job is DEAD, write DROP.
+
+### 7.4 Segment roll (M3)
+
+Runs after a commit, when the active segment is at least `segment_bytes` (16 MiB). Everything in it is already synced.
+
+1. `disk.create(seg_name(last_lsn + 1))`.
+2. Append the header. `disk.sync` the new file. `disk.sync_dir()`.
+3. Switch appends to the new file. The old one is sealed.
+
+A crash after step 1 or during step 2 leaves a missing, empty or torn-header last segment. Recovery steps 5 and 9 handle each case.
+
+### 7.5 Snapshot and compaction (M3)
+
+Runs right after a roll, when the bytes logged since the last snapshot are at least `max(segment_bytes, 2 * last_snapshot_bytes)`. At that moment the active segment is empty and `L = durable_lsn = last_lsn`, so the state in memory is exactly the fold of records up to L.
+
+1. `disk.create("snap-L.tmp")`. Append `state.encode(L)` in 1 MiB chunks. `disk.sync` it.
+2. `disk.rename` to `snap-L.snap`. `disk.sync_dir()`.
+3. Unlink the old snapshot and every segment below the active one. `disk.sync_dir()`.
+
+Invariant at every step: the directory holds one valid snapshot S and segments that cover every LSN after S. The loop is blocked while this runs. The pause is measured (B5).
+
+### 7.6 Clock
+
+The server reads the wall clock once per loop iteration and clamps it: `now = max(wall, last_now)`. `last_now` is not persisted. Only the engine sees `now`. Records carry the times they need (`ready_at`, `deadline`), so replay never reads a clock.
+
+### 7.7 Limits and admission
+
+| Resource | Default limit | Effect at the limit |
+|---|---|---|
+| Live jobs (ready + leased + dead) | `max_jobs` = 100,000 | `enqueue` returns `BUSY` |
+| Live payload + key bytes | `max_bytes` = 64 MiB | `enqueue` returns `BUSY` |
+| Leased jobs | `max_leased` = 10,000 | `lease` returns fewer jobs |
+| Payload | 64 KiB | `BAD_REQUEST` |
+| Key | 64 bytes | `BAD_REQUEST` |
+| Batch | `max_batch_bytes` = 1 MiB, `max_batch_records` = 4,096 | The loop stops reading; TCP pushes back |
+| Idempotency window | 65,536 completed keyed jobs (format constant) | Oldest key is forgotten |
+
+The admission check runs before any record is written. All defaults are planned values. Bytes of Python overhead per job are unknown until measured (B6).
+
+---
+
+## 8. Decision records
+
+Each record gives the decision, the rejected alternatives, the reason, and what would show the decision is wrong.
+
+**D1. One thread. A batch is whatever arrived during the last sync.**
+Rejected: a WAL thread plus an asyncio main thread; a commit timer.
+Why: the request order is the test input, so the simulator can drive the same code with no locks to model. The 4.9 ms sync is already a batching window. A WAL thread would let the server read sockets during the sync, but it adds a lock and a hand-off that the simulation does not cover.
+Wrong if: benchmark B3 shows batch size staying near 1 with 64 pipelined clients, or loop time outside the sync exceeds the sync time.
+
+**D2. `F_FULLFSYNC` on every commit. No weaker default.**
+Rejected: plain `fsync` (47 µs median here); periodic flush.
+Why: on macOS plain `fsync` does not ask the drive to flush. A queue that replies before the drive has the data cannot state G1.
+Wrong if: nothing in simulation can show it. One test spies on `RealDisk.sync` and asserts the call. Modes `fsync` and `none` exist in benchmarks only and every output line labels them "not power-safe" and "page cache only".
+
+**D3. No reply leaves before everything it was computed from is durable. This includes `lease` replies and errors.**
+Rejected: reply to `lease` before the sync and fence with a restart epoch; send error replies at once.
+Why: one rule and one gate. An attempt number from a lost LEASE record would be handed out again after a crash. An error can depend on records that are not yet durable.
+Wrong if: planted bug Z9 (lease reply not gated) passes the simulation. Then the rule buys nothing that a test can see. Cost to measure: every lease waits one sync.
+
+**D4. The batch is the framed unit, with one CRC over header fields and body.**
+Rejected: a frame and CRC per record; a CRC chained to the previous record; separate header and body CRCs.
+Why: the batch is already the unit of write, sync, reply and recovery, and one framed write per sync is what makes D5 sound. Per-record frames allow a valid record after a torn one inside the same unsynced write, which breaks D5. A chained CRC makes a later batch impossible to validate after a damaged one, which D5 needs. Separate header and body CRCs were rejected as not needed. That reason was wrong: a header CRC would let recovery skip a torn batch's bytes, which avoids the refusal and the quadratic search listed under 7.1 known limits (11.1).
+Wrong if: the D5 falsifiers trip, or profiling shows batch encoding matters and a per-record format would be simpler to explain.
+
+**D5. Torn tail or corruption is decided by one question: is there a valid batch after the invalid one?**
+Rejected: always truncate at the first bad batch of the last segment; treat the last `max_batch_bytes` of the log as a tail window; a separate durable-offset file.
+Why: always truncating drops acknowledged data after mid-log damage without a word. A fixed tail window does the same for the last megabyte. An offset file costs another sync per commit. This rule needs no extra I/O and follows from the commit order (7.1).
+Wrong if: crash enumeration produces a legal crash state that recovery calls corruption, except when a payload in the torn batch contains a complete valid batch (7.1 known limits), or the bit-flip sweep finds a flip outside the last batch that starts cleanly.
+
+**D6. CRC-32 from `zlib`.**
+Rejected: CRC-32C (not in the standard library); SHA-256 or BLAKE2.
+Why: standard library, runs in C. The checksum has to catch torn writes and bit flips, not an attacker.
+Wrong if: the bit-flip sweep finds undetected damage, or the checksum is a large share of commit CPU in the B1 profile. In the second case there is nothing better in the standard library and the finding is published.
+
+**D7. The log records outcomes, not requests. Expiry, retry and dead-lettering are records.**
+Rejected: store a timestamp in every record and derive expiry during replay; log the raw command and re-run the policy.
+Why: replay cannot change when the backoff formula, `max_attempts` or the clock changes. Derived expiry needs either a configuration record or a promise never to change settings, and it needs a proof that advancing time in different steps gives the same state. Here `apply` is a few lines per record type and the log is a complete history that a checker can read.
+Cost: each expiry writes a record, so an idle queue with expiring leases still syncs.
+Wrong if: RETRY and DEAD records are a large share of log bytes in a normal run (B4 reports bytes by record type).
+
+**D8. Wall clock for deadlines, clamped to be monotonic within one run.**
+Rejected: a monotonic "queue time" that stops while the server is down; logical ticks.
+Why: deadlines in records must mean something after a restart, and no extra state is needed.
+Wrong if: simulated clock jumps break any of G1 to G12. They may only cause extra deliveries or late expiry.
+
+**D9. `job_id` is the LSN of the ENQUEUE record. The fencing token is the per-job attempt number.**
+Rejected: token = LSN of the LEASE record; random identifiers; a separate job counter.
+Why: both are unique, ordered and free. The attempt counter is already needed for G10, so the token adds no field. A random identifier needs randomness in the core. A counter is more state to snapshot.
+Wrong if: any history shows an attempt number handed out twice for one job (checker rule H4).
+
+**D10. A lease ends when its RETRY or DEAD record is written. A late ack wins if it arrives first.**
+Rejected: reject any ack after the deadline.
+Why: fewer needless redeliveries, and lease intervals are defined by records, which makes G7 a check on log order. The strict rule would need `ack` to read the clock.
+Wrong if: checker rule H5 fails with paused workers.
+
+**D11. The idempotency window is a count: the last 65,536 completed keyed jobs.**
+Rejected: a time window after the ack; keeping keys forever.
+Why: a time window needs a clock in `apply`. A count is deterministic and bounds memory.
+Wrong if: measured memory per key makes the window too costly (B6), or a real workload needs a window measured in time.
+
+**D12. All live jobs and payloads are in memory. The snapshot is a full dump.**
+Rejected: payloads on disk with an in-memory index of (segment, offset).
+Why: with an index, an old segment stays alive while one job in it is live, and compaction must copy live records forward. With payloads in memory, compaction is "write the state, delete files". Admission bounds the size.
+Wrong if: the intended use needs a backlog over `max_bytes`. That would be a different design, not a setting.
+
+**D13. Compaction runs inline, blocking, right after a roll. One snapshot is kept.**
+Rejected: a compactor in a second process that replays sealed segments; `fork` with copy-on-write; two snapshot generations.
+Why: the smallest version. No second process sharing the directory, no interleaving to simulate, and the snapshot point is exact because the active segment is empty. Under the model a renamed snapshot is fully synced, so a second generation only helps against bit rot, which is detect-only here.
+Wrong if: the measured pause at `max_bytes` (B5) is longer than the client timeout. The fallback is the second-process compactor.
+
+**D14. Any I/O error is fail-stop. A sync is never retried.**
+Rejected: retry; switch to read-only.
+Why: after a failed sync the state of the written pages is unknown.
+Wrong if: planted bug Z6 (sync retried) is not caught.
+
+**D15. Admission refuses only `enqueue`. There is no disk-space reserve.**
+Rejected: refuse everything when full; keep a reserved segment or a free-space check so acks can still be written on a full disk.
+Why: a full queue must be able to drain, so `ack` and `nack` are never refused. A reserve adds a call to the disk interface and a capacity model to the simulated disk. Disk full is treated as any write error.
+Wrong if: the "full queue drains" simulation test stalls, or disk-full turns out to be a common way to fail in use.
+
+**D16. The crash model is hostile: unsynced data is arbitrary per sector and directory operations need `sync_dir`.**
+Rejected: a prefix-only model (fewer states, weaker).
+Why: it follows the cited assumptions (section 14) and goes further.
+Wrong if: a real power-loss test on other hardware shows synced data lost. That cannot be run here and the README says so.
+
+**D17. Crash points are enumerated by running the workload again up to operation k.**
+Rejected: deep-copy the disk at every step.
+Why: less code, and it exercises determinism as a side effect.
+Wrong if: the enumeration of the standard workload is too slow for CI (B8). Then enumerate fully at night and sample by seed on each commit.
+
+**D18. Planted bugs are exact text replacements applied to a copy of the source.**
+Rejected: named `if BUG_X:` guards in the core; subclass overrides in the test code.
+Why: the shipped core has no fault switches and needs no seams made for tests. Each entry is `(file, old_text, new_text, expected_failing_test)`. The runner requires `old_text` to occur exactly once, so a stale entry fails loudly.
+Wrong if: entries break on refactors so often that the table is left red.
+
+**D19. No separate reference model of the queue.**
+Rejected: a naive list-based queue used as a differential oracle.
+Why: the history checker and the canonical-bytes comparisons already judge behaviour from outside the engine. A model would be a second implementation to keep in step.
+Wrong if: a planted semantic bug (Z7 to Z12) passes both the checker and the property tests.
+
+**D20. Wire format: a length-prefixed frame with a JSON header and a raw payload.**
+Rejected: one JSON object per line with base64 payloads; a fully binary header.
+Why: readable in a hex dump, standard library only, and the payload stays binary.
+Wrong if: JSON encoding is more than about a third of loop time outside the sync (B3 profile).
+
+**D21. Replication is synchronous primary-backup with one follower and a manual promote.**
+Rejected: Raft; asynchronous log shipping.
+Why: two nodes cannot fail over safely on their own, and from-scratch Raft stores are already common. Asynchronous shipping loses acknowledged data on promote. A leader that never replies alone cannot split from a promoted follower.
+Wrong if: the two-node simulation finds an acknowledged record missing after a promote.
+
+**D22. The outside checker comes before replication.**
+Rejected: replication first.
+Why: the checker needs only the server. Replication is the first thing to cut.
+
+**D23. One queue per data directory. No ordering promise.**
+Rejected: named queues, priorities, FIFO.
+Why: it keeps the state machine small.
+Wrong if: a real need cannot be met by running a second process.
+
+Open, to be decided by measurement: whether to leave the garbage collector on, call `gc.freeze()` after recovery, or disable it (B7). Correctness does not depend on it.
+
+---
+
+## 9. Test plan
+
+### 9.1 Test harness interfaces
+
+```python
+# tests/simdisk.py
+class Crash(Exception): ...
+class SimDisk:                                   # implements Disk
+    ops: int                                     # mutating calls so far
+    crash_at: int | None                         # raise Crash when ops reaches this
+    fail_sync_at: int | None                     # that sync raises OSError and drops pending writes
+    def crash_states(self) -> Iterator[tuple[str, "SimDisk"]]: ...   # a fixed set of cut points from the model, labelled
+    def crash_random(self, rng: random.Random) -> "SimDisk": ...
+    def flip(self, name: str, offset: int, mask: int) -> None: ...   # damage durable bytes
+
+# tests/crashenum.py
+def enumerate_crashes(workload: Callable[[Disk], Iterator[Acked]],
+                      check: Callable[[Disk, list[Acked]], None]) -> int: ...
+    # returns the number of crash states checked
+```
+
+`crash_states()` yields, for the file with pending operations:
+
+- every prefix of its pending operations (this includes "drop all" and "keep all");
+- the next pending append cut at byte offsets 1, 23, 24, 25, half, length-1, and the first and last 512-byte boundary;
+- each cut again with the missing part present as zeros, and as seeded garbage;
+- the full append with its first, middle or last sector replaced by garbage;
+- one earlier pending append replaced by garbage while later ones are kept;
+- each of the above combined with every prefix of the unsynced directory operations.
+
+### 9.2 Test kinds
+
+- **CODEC** (hypothesis). Batch and snapshot encode/decode round trips. `scan_segment` on arbitrary bytes never raises; it only reports "invalid at X".
+- **CE: crash-point enumeration.** Run a deterministic workload once and count N mutating disk operations. For each k in 0..N, run again and crash at operation k. For each state from `crash_states()`: recover, check the invariants below, continue the workload to the end, restart without a crash, check again. Crashes inside recovery itself are enumerated one level deep.
+- **FLIP: bit-flip sweep.** Flip each byte of a small log (and snapshot, from M3). The expected outcome is computed from the rule in 7.1: flip in the last batch → that batch is truncated; anywhere else → `Corruption`.
+- **FAULT.** `fail_sync_at` on each sync of a workload. Expected: the process stops and nothing after the failed sync was acknowledged.
+- **DIFF.** The same random operation sequences on `RealDisk` and `SimDisk` read back the same bytes when no crash occurs.
+- **PROP** (hypothesis stateful, M2). Random command sequences against `Engine` on a `SimDisk`. After every command: the limits of 7.7 hold; `BUSY` left the canonical bytes unchanged; replaying the log gives the live canonical bytes.
+- **SIM: seeded simulation (M2).** One `random.Random(seed)`, an event heap ordered by `(time_ms, seq)`, a simulated clock. Actors: producers that retry with keys and sometimes lose a reply; workers that ack, nack, crash, or pause past the lease; tick events; crash-and-restart events through `crash_random`; clock jumps; from M4 a simulated network. Every run ends with a phase without faults in which the queue must drain. A failing run prints its seed and `pytest --seed N` repeats it.
+- **HC: history checker (M2).** Input: the client-side history (invoke, ok, error, unknown) with times and crash markers. Output: the list of broken rules. Rules are in 9.3. The checker has its own tests: one hand-written bad history per rule must fail.
+- **DET.** The same seed in two subprocesses with different `PYTHONHASHSEED` gives the same history hash. The import test of section 4.1.
+- **KILL (M4).** A real server, `kill -9` in a loop, restart, run HC. Labelled "process crash only": it cannot find a missing sync.
+- **JUDGE (M5).** The outside checker, section 12.
+- **ZOO.** Section 9.5.
+
+Invariants checked by CE at the log level (M1):
+
+| # | Invariant |
+|---|---|
+| I1 | Every record whose `commit` returned before the crash is in the recovered log, byte for byte. |
+| I2 | The recovered records are a prefix of the records appended, in order, with LSNs 1, 2, 3, ... and cut at a batch boundary. |
+| I3 | Recovering again changes neither the records nor the file bytes. |
+| I4 | After recovery, new appends and commits work, LSNs continue without a gap, and a later restart returns everything. |
+| I5 | No modelled crash state makes recovery raise `Corruption`, unless a payload in the torn batch contains a complete valid batch (7.1 known limits). |
+
+From M2, CE also checks at the queue level: every acknowledged operation is reflected, and the recovered canonical bytes equal the state machine applied to a prefix of the operation history that contains all acknowledged operations.
+
+### 9.3 History checker rules
+
+| # | Rule |
+|---|---|
+| H1 | No loss: every job with an `OK` enqueue is, at the end, acked, in the dead list with its payload, or still live. After the drain phase: acked or dead. |
+| H2 | No phantom: every leased `(job_id, payload)` matches an enqueue that returned `OK` or whose outcome is unknown. |
+| H3 | No lease reply for a job is invoked after an `OK` ack for it completed. |
+| H4 | The attempts seen in lease replies for one job are strictly increasing. None repeats, also across crash markers. |
+| H5 | No `OK` ack or nack for attempt a, if a lease reply with a higher attempt for that job completed before the ack was invoked. |
+| H6 | No attempt above `max_attempts`. A job seen in the dead list is never leased afterwards. |
+| H7 | All `OK` and `DUP` enqueue replies for one key carry one `job_id` (within the window). |
+| H8 | Lease k+1 of a job is not granted before (nack invoke time, or deadline of lease k) + `backoff(k)`. |
+| H9 | Every redelivery has a cause: lease k+1 is granted before the deadline of lease k only if a nack for attempt k returned `OK` or has an unknown outcome. |
+
+### 9.4 Guarantee to test
+
+| Guarantee | Tests |
+|---|---|
+| G1 | CE (I1; queue-level check from M2), FAULT, SIM + H1, KILL, JUDGE (`lost`) |
+| G2 | CE over queue workloads, SIM + H3 |
+| G3 | CE (I1 to I4), CODEC |
+| G4 | FLIP, CE (I5: no false refusal) |
+| G5 | PROP (replay bytes equal live bytes), CE with compaction (snapshot + suffix equals full replay), DET import test |
+| G6 | CE inside recovery, roll and compaction |
+| G7 | SIM with paused workers + H9, PROP |
+| G8 | SIM with crashes and paused workers + H4 and H5 |
+| G9 | SIM drain phase + H1 |
+| G10 | SIM + H6 and H8, unit tests on `backoff`, CE (attempts across a crash) |
+| G11 | SIM with duplicate enqueues around crashes and compaction + H7, PROP |
+| G12 | PROP (limits after every command; `BUSY` changes no bytes), SIM "full queue drains" |
+| G13 | DET |
+| G14 | SIM with two nodes, partitions and promote + H1 to H9 |
+
+### 9.5 Bug zoo
+
+Each entry is a text replacement (D18). CI applies each one to a copy of the source, runs the named test, and requires it to fail. The README table lists, per bug: the catching test, how many crash points or seeds it took, and the time. A bug the suite does not catch stays in the table marked "not caught" with the reason.
+
+| # | Planted bug | Must be caught by | Milestone |
+|---|---|---|---|
+| Z1 | `commit` returns without calling `sync` | CE, I1 | M1 |
+| Z2 | The batch CRC is not checked on recovery | CE garbage variants, I2 | M1 |
+| Z3 | A torn tail is not truncated before new appends | CE continue-and-restart, I4 and I5 | M1 |
+| Z4 | Recovery truncates at any bad batch (no later-batch check) | FLIP | M1 |
+| Z5 | No `sync_dir` after creating the segment | CE directory variants, I1 | M1 |
+| Z6 | A sync error is caught and the sync retried | FAULT | M1 |
+| Z7 | `ack` ignores the attempt number | SIM with paused worker, H5 | M2 |
+| Z8 | A reply is released one batch early (gate off by one) | CE over queue workloads | M2 |
+| Z9 | The `lease` reply is not gated on the sync | SIM with crash, H4 | M2 |
+| Z10 | The dead-letter threshold is off by one | SIM, H6 | M2 |
+| Z11 | Backoff ignored (`ready_at = now`) | SIM, H8 | M2 |
+| Z12 | An expired lease is released in memory without a RETRY record | PROP replay bytes, G5 | M2 |
+| Z13 | Expiry fires before the deadline | SIM, H9 | M2 |
+| Z14 | Snapshot renamed before it is synced | CE of compaction | M3 |
+| Z15 | Segments unlinked before the snapshot rename is durable | CE of compaction, I1 | M3 |
+| Z16 | Idempotency keys missing from the snapshot | SIM with compaction and restart, H7 | M3 |
+| Z17 | Replay applies the record at the snapshot LSN again | CE with compaction | M3 |
+| Z18 | No `sync_dir` after a roll | CE at the roll, I1 | M3 |
+| Z19 | Admission is checked after `apply` | PROP, G12 | M3 |
+| Z20 | The leader replies before the follower's ack | Two-node SIM, G14 | M6 |
+| Z21 | The follower acks before its own sync | Two-node SIM, G14 | M6 |
+| Z22 | A promoted node accepts batches from the old epoch | Two-node SIM, G14 | M6 |
+| Z0 | `RealDisk.sync` uses plain `fsync` | **Not catchable in simulation.** A spy test asserts the `F_FULLFSYNC` call. Listed as such | M1 |
+
+---
+
+## 10. Measurement plan
+
+B0 and B1 are measured (README.md, `bench/results/*-2026-12-08.json`, with their commands). Everything else in this section is planned.
+
+Rules for every published number:
+
+- A script in `bench/` writes JSON to `bench/results/` with machine, OS version, Python version, commit, date, power source, load average, sample count and raw samples. README tables are generated from those files.
+- State the sync mode: `full`, `fsync` ("not power-safe on macOS") or `none` ("page cache only"). Show them side by side, so the reader sees what the drive costs and what Python costs.
+- Report p50, p99 and max. Never a mean alone. At least 5 runs; report the median run and the range.
+- Report records per sync and syncs per second with every throughput figure.
+- Latency under load uses an open-loop generator (fixed arrival times), so slow replies do not hide queueing. Closed-loop numbers are labelled as such.
+- No comparison with another system unless it ran on the same laptop with the same durability.
+
+| ID | Question | Method | Milestone |
+|---|---|---|---|
+| B0 | What does a sync cost here | `fsync` and `F_FULLFSYNC`, at least 1,000 samples each, write sizes 4 KiB, 64 KiB, 1 MiB. Also: does `F_FULLFSYNC` succeed on a directory descriptor? If not, `sync_dir` uses `fsync` on the directory and the README says so | M1 |
+| B1 | Does group commit work at the log level | `Wal` in process. 1 to 1,024 records per commit (powers of two), payloads 100 B and 1 KiB, three sync modes. Reports records/s, syncs/s, commit latency | M1 |
+| B2 | CPU ceiling of the engine | Enqueue → lease → ack in process, sync `none`. ops/s and `cProfile` top functions | M2 |
+| B3 | Server throughput and latency | Loopback. 1 to 256 pipelined clients, closed loop; then open loop at 50%, 80%, 95% of the closed-loop maximum. Batch-size histogram. Lease latency | M4 |
+| B4 | Recovery | Replay records/s and total time against log size, with and without a snapshot. Log bytes by record type | M3 |
+| B5 | Snapshot pause | Loop stall against live job count, up to `max_jobs` and `max_bytes` | M3 |
+| B6 | Memory | Bytes per live job and per remembered key (`tracemalloc`, peak RSS) | M3 |
+| B7 | Garbage collector | Loop-time histogram with GC on, frozen after recovery, and off | M4 |
+| B8 | Test cost | Crash states per second, wall time of the full CE run, simulated events per second with the real engine (the bare loop measured 1.6 to 3.6 million per second; the real figure will be far lower) | M1, M2 |
+| B9 | Do the tests fail | The zoo table of 9.5 | every milestone |
+| B10 | A plain alternative | A `sqlite3` queue table with `PRAGMA fullfsync=ON`, same clients and payloads as B3. Published whatever it shows | M4 |
+| B11 | Outside verdict | The outside checker's output per fault and seed | M5 |
+| B12 | Replication cost | B3 with a follower on loopback. Both nodes share one drive, so this is not a two-machine result | M6 |
+
+Predictions to check. These are not results:
+
+- One record per commit in mode `full`: about 200 commits per second (1 / 4.9 ms), whatever the code does.
+- N closed-loop clients: about 200 × N operations per second until the CPU ceiling from B2. Latency between one and two sync periods.
+- A single client that does not pipeline cannot pass about 200 operations per second on this drive.
+
+---
+
+## 11. Milestones
+
+Hours assume about 8 per week and are guesses.
+
+### M1. A write-ahead log that survives every simulated crash point
+
+Size: one or two sittings. Worth publishing alone: a small log with group commit, a written crash model, a test that crashes it at every I/O step, and a table showing the test catching six planted bugs.
+
+Scope limits: one segment, no roll, no snapshot. `Disk.rename` is not yet present. Recovery is steps 1 and 5 to 10 of section 7.1.
+
+Files and functions:
+
+| File | Contents |
+|---|---|
+| `duraq/disk.py` | `Disk` (protocol: `names`, `read`, `create`, `append`, `sync`, `truncate`, `unlink`, `sync_dir`); `RealDisk.__init__(root, sync="full")` and the eight methods |
+| `duraq/wal.py` | `Corruption`; `seg_name`; `encode_header`; `decode_header`; `encode_batch`; `decode_batch`; `scan_segment`; `Wal.__init__`, `Wal.append`, `Wal.commit`; attributes `last_lsn`, `durable_lsn`, `pending_bytes` |
+| `duraq/recovery.py` | `recover(disk, apply) -> Wal` |
+| `tests/simdisk.py` | `Crash`; `SimDisk` with the eight `Disk` methods, `ops`, `crash_at`, `fail_sync_at`, `crash_states`, `crash_random`, `flip` |
+| `tests/crashenum.py` | `enumerate_crashes(workload, check)` |
+| `tests/zoo.py` | `ENTRIES` (Z1 to Z6); `run_entry(entry) -> bool` (copy the source, replace the text, run the named test in a subprocess) |
+| `tests/test_codec.py` | CODEC for headers and batches |
+| `tests/test_crash_wal.py` | CE with invariants I1 to I5; crashes inside recovery |
+| `tests/test_flip.py` | FLIP over a small log |
+| `tests/test_fault.py` | FAULT with `fail_sync_at` |
+| `tests/test_realdisk.py` | DIFF; the spy test for `F_FULLFSYNC` (Z0) |
+| `tests/test_zoo.py` | each of Z1 to Z6 must fail its named test |
+| `bench/sync_bench.py` | B0 |
+| `bench/wal_bench.py` | B1 |
+| `README.md`, `DESIGN.md` | crash model, what is simulated only, zoo table, B0 and B1 tables |
+
+The CE workload: 20 commits of 1 to 5 records each, with record sizes from a seeded generator that cross 512-byte boundaries; plus small hypothesis-generated workloads.
+
+Done when:
+
+1. CE passes on the clean build for every state from `crash_states()`, including one level of crashes inside recovery.
+2. FLIP, FAULT, CODEC and DIFF pass.
+3. Each of Z1 to Z6 makes its named test fail, and CI asserts it. Z0 is listed as not catchable.
+4. B0 and B1 results are committed with raw samples, and B0 says whether `F_FULLFSYNC` works on a directory.
+5. The README states the crash model, states that real power loss is untested, and shows the zoo table with crash states checked and wall time.
+6. CI is green on macOS and Ubuntu runners. On Linux `RealDisk.sync` uses `os.fsync`.
+
+Stop condition: if CE cannot be made to catch Z1, Z2 and Z3, the test approach is wrong and nothing later should be built on it.
+
+### 11.1 M1 as built: changed decisions and precisions
+
+Each item says what the design said, what was built, and why.
+
+1. **`fail_sync_at` counts sync calls.** The design put it next to `ops` without a unit. Built: `SimDisk.syncs` counts `sync` calls, and `fail_sync_at = s` makes sync call number s (from 0) fail. Why: FAULT loops over the syncs of a workload; counting all operations would need a list of which operations are syncs.
+2. **`enumerate_crashes(workload, check, start=None)`.** The design had two arguments. Built: an optional `start` holds the files of the starting disk. Why: crashes inside recovery are enumerated by running recovery alone on a post-crash disk, crashing it after each of its operations. A post-crash disk has no pending operations, so its files are copied as plain bytes. No disk with pending operations is ever copied (D17 holds).
+3. **`run_entry(entry) -> (caught, output)`.** The design returned a bool. Built: it also returns the pytest output, and each entry carries an id, a description and the expected failure text: `(id, bug, file, old_text, new_text, test, reason)`. A bug counts as caught only when pytest exits with code 1 (a test failed) and its output contains `reason`. Code 2 or more is a collection or usage error and does not count. Without `reason`, a typo in the planted text (an `AttributeError`) counted as a catch. Why: the README table needs the case at which the test failed. `tests/test_zoo.py` also runs each named test on an unchanged copy and requires it to pass, so a test that fails in the copy for an unrelated reason cannot count as a catch.
+4. **Recovery refuses more than one segment.** The design limits M1 to one segment and lists recovery steps 1 and 5 to 10. Built: if two or more `seg-*` files exist, `recover` raises `Corruption`. Why: M1 cannot create a second segment, and reading only one of two would drop the other's records without a word.
+5. **`Wal.append` raises `ValueError`.** The design said it asserts that the body stays within 4 MiB. Built: `ValueError` for a body over 4 MiB and for a record type outside 1 to 255. Why: `assert` is removed by `python -O`, and an oversize batch would be written and then read back as a torn tail.
+6. **Z0 runs in the zoo on macOS.** Z0 is still not catchable in simulation. Built: on macOS the zoo plants it, and the spy test `test_sync_call` fails. On Linux the entry is skipped, because `RealDisk` uses `os.fsync` there anyway.
+7. **Sectors are file sectors.** Built: cut points at "the first and last 512-byte boundary" are the first and last file offsets that are multiples of 512 strictly inside the pending append. A garbage sector replaces only the bytes of the append inside that sector. Bytes covered by a returned sync are never changed.
+8. **An empty append is a no-op** in `SimDisk`. It is counted as an operation but adds no pending operation.
+9. **Random subsets of directory operations** (`crash_random`) apply create and unlink by file identity: an unlink removes the name only if it still names the same file object.
+10. **"Continue the workload to the end"** in CE means: commit the batches of the fixed workload that are not in the recovered log. After the restart the log must then equal the whole workload, record for record. This is how I4 is checked.
+11. **FLIP flips every bit** of every byte (8 flips per byte), not one flip per byte.
+12. **`sync_dir` uses `F_FULLFSYNC` on macOS.** B0 found that `F_FULLFSYNC` succeeds on a directory descriptor on this machine, so the fallback of section 10 (B0) and section 15 is not needed here.
+13. **Test-cost numbers (B8, M1 part)** come from the output of the CE test and of `python tests/zoo.py`, not from a JSON file in `bench/results/`. A B8 script is still planned.
+14. **Extra tests from mutation experiments.** One-line breaks were planted in a copy of the source (not part of the zoo), and the suite without the zoo was run on each. Tests were added for every break that changed behaviour and was missed: the LSN gap and header checks, rule 4 of 5.3 and the header version and reserved fields with a correct CRC, the 4 MiB limit in `Wal.append` on both sides, both sides of `first_lsn >=` in step 7, an empty `commit`, `pending_bytes` after a commit, `*.tmp` removal, two segments, the sync mode check, short writes, which file each sync reaches, and the crash model itself (`tests/test_simdisk.py`). The last result is in README.md under "Bug zoo".
+15. **Found gap, not fixed: the sync after the torn-tail truncate.** Removing `disk.sync` after `disk.truncate` in recovery step 7 changes no recovered record. Under the model, pending operations survive as a prefix, so the truncate always becomes durable before or with the next synced append. A real file system may not keep that order. The code keeps the sync, as step 7 says. The break now fails CE only because the number of crash states changes (item 20), which is not a check of the sync.
+16. **`Wal` refuses to continue after a failed commit.** The design said only that any `OSError` ends the process. Built: if `disk.append` or `disk.sync` raises inside `commit`, every later `commit` raises `OSError`. Why: on Linux ext4 a failed page stays readable (2.1), so a caller that retried `commit` would write the batch twice and acknowledge it. The next restart would then refuse to start. SimDisk cannot show this, so the latch is tested directly.
+17. **`Wal.append` copies the payload** with `bytes(payload)`. Why: the caller may reuse a mutable buffer between `append` and `commit`, and the log must hold the bytes that were applied (G5). For a `bytes` argument CPython returns the same object, so the copy costs nothing then.
+18. **`RealDisk` keeps one descriptor per file and has `close()`.** The design did not say how files are opened. Built: `create` or the first `append` opens the file with `O_APPEND`. `append`, `sync` and `truncate` use that descriptor until `unlink` or `close`. Why: on Linux a writeback error can be lost if no descriptor is open when it happens and the inode is evicted. This is reasoning only; it cannot be produced on this laptop. It also removes two open and close pairs from each commit.
+19. **D4's reason was wrong.** D4 said a header CRC would only save a search. It would also let recovery trust `body_len` and skip a torn batch's bytes, which removes two known limits of 7.1. The format is unchanged in M1.
+20. **CE checks the exact number of crash states** (2,431 inside recovery and 580 after workload operations for the standard workload). A gentler crash model gives fewer states. Some of those gentler models hid real recovery bugs while the old check (more than zero states) passed. The numbers must be updated on purpose when the workload or the model changes.
+
+### M2. The queue state machine, in process (about 5 weeks)
+
+Scope: `state.py`, `engine.py` (without roll, compaction or admission by bytes of log), `tests/sim.py`, `tests/checker.py`. `recover` is called with `state.apply`. The log is still one segment and grows without bound. The README says so.
+
+Done when:
+
+- PROP passes: limits hold, replay bytes equal live bytes.
+- CE over queue workloads passes the queue-level check (G1, G2).
+- SIM + HC passes 200 seeds in CI, each ending with a drained queue.
+- The checker's own bad-history tests pass, one per rule H1 to H9.
+- DET passes (G13).
+- Z7 to Z13 are caught or listed as not caught.
+- B2 and the simulator part of B8 are published.
+
+### M3. Segments, snapshot, compaction, admission (about 4 weeks)
+
+Scope: `Disk.rename`; roll (7.4); `State.encode`/`decode` in the snapshot format; `compact` (7.5); full recovery (all steps of 7.1); limits of 7.7; `python -m duraq inspect DIR` (list files with LSN ranges, verify, print the canonical-state hash).
+
+Done when:
+
+- CE covers roll and compaction (G6). FLIP covers the snapshot and sealed segments (G4).
+- Snapshot plus suffix gives the same bytes as full replay in CE and SIM (G5).
+- SIM "full queue drains" passes (G12).
+- Z14 to Z19 are caught or listed as not caught.
+- B4, B5, B6 are published.
+
+### M4. Server and client (about 3 weeks)
+
+Scope: `protocol.py`, `server.py` (the loop of 7.2 with `selectors`), `client.py` (blocking; 5 s default timeout; on timeout it closes the connection and reports an unknown outcome), a simulated network in SIM for lost and duplicated requests and replies, the KILL test.
+
+Done when:
+
+- SIM passes through the protocol layer.
+- 1,000 `kill -9` cycles on the real disk show no HC violation. The result is labelled "process crash only".
+- B3, B7 and B10 are published.
+
+### M5. The outside checker (about 2 weeks)
+
+Section 12.
+
+Done when: its output for every applicable fault and at least 3 seeds is committed unedited, including any failure. Each failure is either fixed or documented with its timeline. The limits in section 12 are stated next to the results.
+
+### M6. Replication to one follower (about 5 weeks; first to cut)
+
+Section 13.
+
+Done when: two-node SIM with crashes, partitions and promote passes H1 to H9 and G14 over 1,000 seeds; canonical bytes match on both nodes at equal LSN; Z20 to Z22 are caught; the double-promote scenario reports `DIVERGED`; B12 is published; the consistency statement and its limits are in the README.
+
+---
+
+## 12. The outside checker: queue-chaos
+
+The checker is `github.com/biplabku/queue-chaos`. It is independent of this project, which is its value here. It is a small project, so its verdict is an outside opinion, not an authority.
+
+What its README, quick-start and `chaos.py` say, as read on 2026-12-08 (to be re-read as the first step of M5):
+
+- An adapter is an executable called as `adapter enqueue <start> <end> <work_ms>` and `adapter work <worker_id>`.
+- Workers print `START|END|CANCEL job_id worker_id unix_ms` on standard output.
+- Environment: `CHAOS_URL`, `CHAOS_CONCURRENCY`, `CHAOS_STUCK_MS`, `CHAOS_GRACE_MS`.
+- The harness starts the broker itself as a Docker container, chosen from a fixed table of backends. No option for a custom backend is documented.
+- Failing verdicts: `lost`, `concurrent`, `dup_unexplained`. Lease overlap and explained redeliveries are reported, not failed.
+
+Plan:
+
+1. A `Dockerfile` that runs `python -m duraq serve --dir /data --port 7711`.
+2. Ask upstream for a generic "custom image and port" option, or for a `duraq` entry in the backend table. Until that exists, carry a patch of a few lines against a pinned commit and say so next to the results.
+3. An adapter of about 60 lines using the duraq client:
+   - `enqueue` uses `key = str(job_id)`, so harness retries cannot create a second job;
+   - `work` leases with `lease_ms = CHAOS_STUCK_MS`, prints `START`, sleeps, prints `END`, then acks;
+   - on SIGTERM it nacks jobs in flight and prints `CANCEL` within `CHAOS_GRACE_MS`;
+   - `max_attempts` is set high, because the checker counts a dead-lettered job as lost.
+4. Faults to run: `none`, `kill`, `term`, `pause`, `broker-restart`, `partition`, `mix`, several seeds each. Faults tied to specific backends (disk full, clock skew, command hold) do not apply.
+5. Pass condition: `lost=0 concurrent=0 dup_unexplained=0` on every seed.
+6. It runs in a GitHub Actions Ubuntu job only. It needs Docker, which the development laptop does not use.
+
+Limits to print next to the results:
+
+- A container restart is a process stop. The page cache survives. The checker cannot find a missing sync.
+- In the container the server runs on Linux, so `F_FULLFSYNC` is not used there.
+- The checker therefore judges leases, redelivery, reconnection and recovery logic. Durability under power loss rests on crash enumeration alone.
+
+If the harness cannot be pointed at duraq within one sitting, this milestone is cut and the README says so.
+
+---
+
+## 13. Replication (M6, design only)
+
+**Model.** One leader, one follower. Roles come from the command line: `serve` or `serve --follow HOST:PORT`. The follower serves no client requests; it answers `NOT_LEADER` with the leader's address.
+
+**Consistency statement.** "Acknowledged operations are on both nodes' disks. All requests go to the leader. Failover is a manual command. There is no automatic election."
+
+**Stream.**
+
+1. The follower connects with `(epoch, first_lsn and crc of its last batch)`.
+2. The leader finds its own batch at that LSN with `scan_segment` and compares.
+3. Outcomes:
+   - same epoch, same batch: stream from the next batch;
+   - follower epoch lower, or follower ahead of the leader in the same epoch, or the leader has compacted past that LSN: the follower wipes its directory and receives the snapshot and segments. A follower can be ahead by one batch when the leader crashed after sending and before its own sync. That batch was never acknowledged, because a reply needs both syncs;
+   - same epoch, the follower's LSN exists on the leader, but the batch differs: `DIVERGED`. Both sides stop. The operator decides;
+   - follower epoch higher: the leader is stale. It answers `NOT_LEADER` to everything and must be restarted as a follower.
+4. Per commit the leader does: `disk.append` locally, send the batch bytes, `disk.sync` locally, wait for the follower's ack. The follower validates the batch with `decode_batch`, appends, syncs, applies, and replies with its `durable_lsn`.
+5. The reply gate becomes `min(leader durable_lsn, follower durable_lsn)`.
+
+**Promote.** `python -m duraq promote` on a node appends EPOCH(e+1), commits it locally, and from then on the node is a leader that replies alone, until a follower connects. Run on the follower, this is failover: it is safe without contacting the old leader, because every acknowledged record of epoch e is on the follower, and the old leader cannot acknowledge anything without it. Run on the leader, it lets the queue continue while the follower is gone.
+
+| Failure | Behaviour |
+|---|---|
+| Follower crash or partition | The leader's replies stall. The operator restores the follower or runs `promote` on the leader |
+| Leader crash | Clients get errors until the operator runs `promote` on the follower. An unacknowledged last batch may or may not survive |
+| Slow follower | Leader latency follows it. Visible in `stats` |
+| Old leader returns after a promote | Its epoch is lower. Started with `--follow`, it wipes and resyncs |
+| The operator runs `promote` on both nodes in the same epoch | Two histories. Not prevented. Detected as `DIVERGED` at first contact when the logs differ. This is the one rule the operator must keep, and the README says so |
+| Damage on one node | `inspect` finds it. Reseed from the other node |
+
+---
+
+## 14. Prior art used
+
+What was taken from where. Statements about other systems are limited to what these pages say.
+
+- **SQLite, "Atomic Commit In SQLite"** (sqlite.org/atomiccommit.html). File size may change before content; sector writes are not assumed atomic; the directory is synced after creating a journal; full sync on macOS. Used for the crash model and D2, D16.
+- **Apple `fsync(2)` manual page.** `fsync` does not force the drive to write; `F_FULLFSYNC` does. Used for D2.
+- **FoundationDB testing documentation** (apple.github.io/foundationdb/testing.html). Deterministic simulation in one process with simulated disk, network and time. `tests/sim.py` is a much smaller version of that idea.
+- **TigerBeetle safety documentation** (docs.tigerbeetle.com/concepts/safety). Checksummed, hash-chained data; storage faults that this project puts out of scope; the difficulty of handling a failed sync. Used for D4 (the chain was considered and rejected), D14 and the out-of-scope list.
+- **Amazon SQS visibility timeout documentation.** The lease-with-timeout model, redelivery inside at-least-once, dead-letter queues. Used for G7 to G10.
+- **queue-chaos** README, quick-start and `chaos.py`. Used for section 12 and checker rule H9.
+
+---
+
+## 15. Risks and cuts
+
+| Risk | Sign | Action |
+|---|---|---|
+| The simulated disk shares its author's blind spots. A wrong model hides the same bug in the log | Cannot be seen on this laptop | The model is a published table (2.1). DIFF checks the no-crash half. Docs never say "crash-safe" without "under the simulated model". Outside review is invited |
+| `F_FULLFSYNC` is refused on a directory descriptor | B0 reports an error | Use `fsync` on the directory and say so |
+| Requests cannot be read during a sync, so clients time out under load | B3: batch size or latency grows without bound | Revisit D1 |
+| The snapshot pause is too long | B5 above the client timeout at `max_bytes` | Lower `max_bytes` and say so. Then the D13 fallback |
+| The simulator is too slow for enough seeds | B8 under about 10,000 events per second | Shrink workloads; run long seed lists at night. Cut seed count before cutting checks |
+| CE is too slow for every commit | Full run over a few minutes | Full enumeration at night; seeded sample per commit |
+| queue-chaos cannot drive a broker it did not start | Step 2 of section 12 fails | Pinned patch; otherwise cut M5 and say so |
+| Python speed makes the numbers look weak | Under about 1,000 enqueues per second at high concurrency | Publish them with the sync ceiling explained. The claim is correctness evidence, not speed |
+| Line budget passed | The CI line count goes over 2,500 | Cut in this order: replication (M6), DROP and the dead-list operations, `stats`, `inspect` |
+| M2 takes too long | More than 7 weeks | Publish M2 with fewer seeds and the checker rules that are done; list the rest as open |
+| Replication does not converge | M6 not passing after about 6 weeks | Ship M1 to M5 as the project. Keep section 13 as a design with its simulation plan |
