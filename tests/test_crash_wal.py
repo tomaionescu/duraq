@@ -53,7 +53,7 @@ def test_ce_standard_workload():
     total = counts["after workload ops"] + counts["inside recovery"]
     print(f"\nCE standard workload: {total} crash states checked {counts} in {seconds:.1f} s")
     # A smaller crash model must fail here. Update the numbers on purpose when the workload or model changes.
-    assert counts == {"inside recovery": 2407, "after workload ops": 580}
+    assert counts == {"inside recovery": 3070, "after workload ops": 581}
 
 
 @settings(max_examples=25, deadline=None)

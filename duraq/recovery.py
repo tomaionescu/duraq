@@ -28,6 +28,7 @@ def recover(disk: Disk, apply: Callable[[int, int, bytes], None],
     apply(lsn, rtype, payload) for each record after S, and return a Wal at the end of the log.
     load may be None only if the directory holds no snapshot. The steps are numbered as in 7.1.
     """
+    disk.sync_dir()  # a killed process can leave names it never synced; recovery must act only on durable ones
     for name in owned(disk.names(), tmp_name):  # 1
         disk.unlink(name)
 
@@ -74,6 +75,7 @@ def recover(disk: Disk, apply: Callable[[int, int, bytes], None],
         raise Corruption(snaps[-1], 0, f"the log ends at LSN {next_lsn - 1}, before the snapshot")
     if segments and end < len(data):  # 7: a torn tail of the last segment, cut only after every check passed
         disk.truncate(segments[-1], end)
+    if segments:  # the bytes read above may be ones a killed process never synced: no reply may rest on them yet
         disk.sync(segments[-1])
 
     name = segments[-1] if segments else seg_name(next_lsn)

@@ -10,8 +10,8 @@ from dataclasses import dataclass
 
 from duraq.disk import Disk
 from duraq.recovery import compact, recover
-from duraq.state import (DEAD, DEAD_RECORD, ENQUEUE, JOB_ID, LEASE, LEASED, READY, RETRY, R_ACK, R_DEAD,
-                         R_DROP, R_ENQUEUE, R_LEASE, R_RETRY, Job, State)
+from duraq.state import (DEAD, DEAD_RECORD, ENQUEUE, EPOCH, JOB_ID, LEASE, LEASED, READY, RETRY, R_ACK, R_DEAD,
+                         R_DROP, R_ENQUEUE, R_EPOCH, R_LEASE, R_RETRY, Job, State)
 from duraq.wal import SEG_HEADER, Wal
 
 MAX_PAYLOAD = 64 * 1024
@@ -145,16 +145,27 @@ class Engine:
         return self._reply("OK", {"jobs": len(self.state.jobs), "leased": self.state.leased,
                                   "bytes": self.state.bytes})
 
+    def promote(self) -> None:
+        """Start a new epoch in which a reply waits for this node's sync alone (DESIGN.md 13)."""
+        self._write(R_EPOCH, EPOCH.pack(self.state.epoch + 1, 0))
+
+    def pair(self) -> None:
+        """From this record on, a reply also waits for the follower's sync."""
+        self._write(R_EPOCH, EPOCH.pack(self.state.epoch, 1))
+
     def commit(self) -> int:
-        """One batch, one append, one sync. Then roll the segment if it is full (DESIGN.md 7.4), and after
-        a roll compact if the sealed segments hold max(segment_bytes, 2 * snapshot bytes) or more (7.5).
-        Returns durable_lsn. Any OSError must end the process."""
+        """One batch, one append, one sync, then maintain(). Returns durable_lsn. Any OSError must end the process."""
         durable = self.wal.commit()
+        self.maintain()
+        return durable
+
+    def maintain(self) -> None:
+        """Roll the segment if it is full (DESIGN.md 7.4), and after a roll compact if the sealed segments hold
+        max(segment_bytes, 2 * snapshot bytes) or more (7.5). The state must hold exactly the durable records."""
         if self.wal.size >= self.cfg.segment_bytes:
             self.wal.roll()
             if self.wal.sealed >= max(self.cfg.segment_bytes, 2 * self.wal.snap_bytes):
                 compact(self.wal.disk, self.state, self.wal)
-        return durable
 
 
 def open_engine(disk: Disk, cfg: Config) -> Engine:

@@ -42,7 +42,8 @@ def test_inspect_lists_verifies_and_hashes(tmp_path, capsys):
         "seg-00000000000000000011.log  24 bytes  segment at LSN 11, no records",
         "snap-00000000000000000006.snap  282 bytes  snapshot up to LSN 6: 6 jobs, 0 done keys",
     ]
-    assert out[-2:] == ["verify: ok, last LSN 10, 6 jobs (5 ready, 1 leased, 0 dead), 7 keys", f"state sha256 {digest}"]
+    assert out[-2:] == ["verify: ok, last LSN 10, epoch 0, paired 0, 6 jobs (5 ready, 1 leased, 0 dead), 7 keys",
+                        f"state sha256 {digest}"]
 
 
 def test_inspect_reports_a_torn_tail_and_does_not_truncate_it(tmp_path, capsys):

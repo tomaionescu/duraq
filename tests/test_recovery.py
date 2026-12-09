@@ -153,6 +153,33 @@ def test_unlink_of_a_torn_new_segment_is_synced():
         assert [record[0] for record in read_log(state)] == [1, 2, 3, 4], label
 
 
+def test_recovery_syncs_what_a_process_crash_left_unsynced():
+    """kill -9 keeps the page cache. Recovery reads a batch whose sync never ran, or a segment whose directory entry
+    was never synced, and a reply may depend on it (a DUP, or a follower's copy). So recovery makes both durable."""
+    disk = SimDisk()
+    wal = recover(disk, lambda lsn, rtype, payload: None)
+    wal.append(1, b"a")
+    disk.crash_at = disk.ops + 1  # kill -9 between the commit's append and its sync
+    with pytest.raises(Crash):
+        wal.commit()
+    disk.crash_at = None
+    assert recover(disk, lambda lsn, rtype, payload: None).durable_lsn == 1  # the process restarts on the same files
+    for label, state in disk.crash_states(subsets=True):  # then the power fails
+        assert [record[0] for record in read_log(state)] == [1], label
+    wal = recover(disk, lambda lsn, rtype, payload: None)
+    wal.append(1, b"b")
+    wal.commit()
+    disk.crash_at = disk.ops + 3  # kill -9 at the roll's sync_dir
+    with pytest.raises(Crash):
+        wal.roll()
+    disk.crash_at = None
+    wal = recover(disk, lambda lsn, rtype, payload: None)
+    wal.append(1, b"c")
+    wal.commit()
+    for label, state in disk.crash_states(subsets=True):
+        assert [record[0] for record in read_log(state)] == [1, 2, 3], label
+
+
 def test_a_refusal_truncates_nothing():
     """A torn tail is truncated only after every check passed, so a refused directory keeps its bytes."""
     files = {snap(3): b"3", seg_name(1): seg(1, 1, 1) + b"torn"}  # the log ends at LSN 2, before the snapshot

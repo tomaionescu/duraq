@@ -128,6 +128,7 @@ class Wal:
         self.size = SEG_HEADER.size  # bytes in the active segment
         self.sealed = 0  # bytes in the other segments
         self.snap_bytes = 0  # bytes in the last snapshot
+        self.last_batch = b""  # the bytes of the last commit, for the follower (DESIGN.md 13)
 
     def append(self, rtype: int, payload: bytes) -> int:
         """Buffer one record and return its LSN. Nothing is written yet."""
@@ -156,10 +157,22 @@ class Wal:
             self.disk.sync(self.segment)
             self.failed = False
             self.size += len(batch)
+            self.last_batch = batch
             self.pending = []
             self.pending_bytes = 0
             self.durable_lsn = self.last_lsn
         return self.durable_lsn
+
+    def write(self, data: bytes, last_lsn: int) -> None:
+        """Append batches that the leader made, then sync once (the follower, DESIGN.md 13)."""
+        if self.failed or self.pending:
+            raise OSError("an earlier commit or roll failed, or records are pending")
+        self.failed = True
+        self.disk.append(self.segment, data)
+        self.disk.sync(self.segment)
+        self.failed = False
+        self.size += len(data)
+        self.last_lsn = self.durable_lsn = last_lsn
 
     def roll(self) -> None:
         """Seal the active segment and start a new one at the next LSN to commit (DESIGN.md 7.4).

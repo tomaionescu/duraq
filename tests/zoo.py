@@ -22,7 +22,7 @@ ENTRIES = [
     ("Z2", "the batch CRC is not checked on recovery", "duraq/wal.py",
      "    if zlib.crc32(data[off + 8:end]) != crc:\n        return None\n", "", CE, "I2:"),
     ("Z3", "a torn tail is not truncated before new appends", "duraq/recovery.py",
-     "        disk.truncate(segments[-1], end)\n        disk.sync(segments[-1])\n", "        pass\n", CE,
+     "        disk.truncate(segments[-1], end)\n", "        pass\n", CE,
      "invalid batch followed by a valid batch"),
     ("Z4", "recovery truncates at any bad batch (no later-batch check)", "duraq/recovery.py",
      "(later or i < len(segments) - 1)", "(i < len(segments) - 1)", "tests/test_flip.py::test_flip_every_bit",
@@ -85,6 +85,18 @@ ENTRIES += [
      "        if len(self.state.jobs) > self.cfg.max_jobs or self.state.bytes > self.cfg.max_bytes:\n"
      "            return self._reply(\"BUSY\")\n",
      "tests/test_engine.py::test_bad_request_and_busy_write_nothing", "assert ('BUSY', None) == ('OK', 1)"),
+]
+SIM2 = "tests/test_sim2.py::test_sim2_seeds"
+ENTRIES += [
+    ("Z20", "the leader replies before the follower's ack", "duraq/server.py",
+     "                if self.engine.state.paired and conn.held[0][0] > self.acked:  # G14: on the follower's disk too\n"
+     "                    break\n", "", SIM2, "G14:"),
+    ("Z21", "the follower acks before its own sync", "duraq/replica.py",
+     "        engine.wal.write(", "        self.send(protocol.frame({\"op\": \"acked\", \"lsn\": lsn + sum(map(len, (r for _, r in raw)))}))\n"
+     "        engine.wal.write(", SIM2, "G14:"),
+    ("Z22", "an older-epoch leader keeps streaming to a follower with a higher epoch", "duraq/replica.py",
+     "        raise Stale(", "        print(", "tests/test_replica.py::test_a_promoted_node_refuses_to_follow_an_older_leader",
+     "G14:"),
 ]
 SERVER = "tests/test_server.py::"
 ENTRIES += [

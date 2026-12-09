@@ -13,7 +13,7 @@ import sys
 import time
 from collections import deque
 
-from duraq import protocol
+from duraq import protocol, replica
 from duraq.disk import Disk
 from duraq.engine import Config, open_engine
 
@@ -36,14 +36,21 @@ class Conn:
         self.held_bytes = 0  # bytes in held
         self.out = bytearray()  # replies whose gate is durable, not yet sent
         self.closing = False  # a bad frame came, or the client sent all it will: close once the replies are sent
+        self.hello: dict | None = None  # a follower's first frame, answered after the commit (replica.py)
+        self.replica = False  # a follower's connection: its frames are not requests
 
 
 class Server:
     """Steps 2 to 6 of DESIGN.md 7.2. The caller puts bytes into Conn.inbuf, calls iterate and sends Conn.out."""
 
     def __init__(self, engine, max_batch_records: int = MAX_BATCH_RECORDS,
-                 max_batch_bytes: int = MAX_BATCH_BYTES) -> None:
+                 max_batch_bytes: int = MAX_BATCH_BYTES, *, leader: str | None = None) -> None:
         self.engine = engine
+        self.leader = leader  # set on a follower: every request gets NOT_LEADER with this address
+        self.follower: Conn | None = None  # the follower's connection (DESIGN.md 13)
+        self.acked = 0  # the follower's durable LSN, as it last reported it
+        self.next_lsn = 0  # the next LSN to send to the follower
+        self.beat_at = 0  # server time of the next heartbeat on an idle follower link
         self.max_records, self.max_bytes = max_batch_records, max_batch_bytes
         self.conns: list[Conn] = []
         self.last_now = 0  # not persisted (DESIGN.md 7.6)
@@ -57,11 +64,13 @@ class Server:
     def close(self, conn: Conn) -> None:
         """Forget a connection. Its requests that ran stay run; their replies are dropped."""
         self.conns.remove(conn)
+        if conn is self.follower:
+            self.follower = None
 
     def iterate(self, wall_ms: int) -> int | None:
         """One loop iteration. Returns the next lease deadline, or None. An OSError must end the process."""
         now = self.last_now = max(wall_ms, self.last_now)
-        deadline = self.engine.tick(now)
+        deadline = None if self.leader else self.engine.tick(now)
         wal = self.engine.wal
         self.full, taken, count = False, True, 0
         while taken and not self.full:  # one request per connection per round: a long pipeline starves no one
@@ -74,16 +83,22 @@ class Server:
                     break
                 if len(conn.out) + conn.held_bytes <= OUT_HIGH and self._run_one(conn, now):
                     taken, count = True, count + 1
-        self.engine.commit()
+        if not self.leader:
+            self.engine.commit()
+            replica.lead(self)
         for conn in self.conns:
             while conn.held and conn.held[0][0] <= wal.durable_lsn:
+                if self.engine.state.paired and conn.held[0][0] > self.acked:  # G14: on the follower's disk too
+                    break
                 conn.out += conn.held.popleft()[1]
             conn.held_bytes = sum(len(reply) for _, reply in conn.held)  # 0 when every reply was released
         return deadline
 
     def _run_one(self, conn: Conn, now: int) -> bool:
         """Run the first complete request in conn.inbuf and hold its reply. False if there is none."""
-        gate = self.engine.wal.last_lsn  # the gate of a reply that writes nothing
+        if conn.replica:  # a follower's acks, read by replica.pump
+            return False
+        gate = 0 if self.leader else self.engine.wal.last_lsn  # the gate of a reply that writes nothing
         try:
             got = protocol.parse(conn.inbuf, protocol.MAX_PAYLOAD)
         except protocol.FrameError:
@@ -97,32 +112,44 @@ class Server:
             return False
         header, payload, size = got
         del conn.inbuf[:size]
+        if header.get("op") == "follow" and not self.leader:
+            conn.hello, conn.replica = header, True
+            return True
         try:
+            if self.leader:  # a follower runs nothing
+                raise ValueError
             op, args = protocol.request_args(header, payload)
         except ValueError:
-            op, result = None, ("BAD_REQUEST", None)
+            op, result = None, ("NOT_LEADER", self.leader) if self.leader else ("BAD_REQUEST", None)
         else:
             method = getattr(self.engine, op)
-            result, gate = method(*args, now) if op in TAKES_NOW else method(*args)
+            if op == "lease" and self.engine.state.paired and self.follower is None:  # held, its leases would run out
+                result, gate = ("OK", []), 0
+            else:
+                result, gate = method(*args, now) if op in TAKES_NOW else method(*args)
         reply = protocol.reply(header.get("id"), op, result, now)
         conn.held.append((gate, reply))
         conn.held_bytes += len(reply)
         return True
 
 
-def serve(disk: Disk, port: int, cfg: Config | None = None, host: str = "127.0.0.1") -> None:
-    """Recover the directory and serve on host:port (0 picks a free port) until SIGTERM or SIGINT."""
-    server = Server(open_engine(disk, cfg or Config()))
+def serve(disk: Disk, port: int, cfg: Config | None = None, host: str = "127.0.0.1",
+          follow: str | None = None) -> None:
+    """Recover the directory and serve on host:port (0 picks a free port) until SIGTERM or SIGINT. With follow
+    (HOST:PORT of the leader) it is a follower: it copies the leader's log and answers requests with NOT_LEADER."""
+    sel = selectors.DefaultSelector()
+    up = _Upstream(follow, disk, cfg or Config(), sel) if follow else None
+    server = Server(up.follower.engine if up else open_engine(disk, cfg or Config()), leader=follow)
     listener = socket.create_server((host, port), backlog=1024)
     listener.setblocking(False)
-    sel = selectors.DefaultSelector()
     sel.register(listener, selectors.EVENT_READ)
     socks: dict[Conn, list] = {}  # [socket, monotonic ms when it last had nothing unsent or sent a byte]
     stop: list[int] = []
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda signum, frame: stop.append(signum))
     addr = listener.getsockname()  # the address really bound, and the port that 0 picked
-    print(f"duraq: serving on {addr[0]}:{addr[1]}, last LSN {server.engine.wal.last_lsn}", flush=True)
+    print(f"duraq: serving on {addr[0]}:{addr[1]}, last LSN {server.engine.wal.last_lsn}"
+          + (f", following {follow}" if follow else ""), flush=True)
     deadline = None
     while not stop:
         wall = time.time_ns() // 1_000_000
@@ -130,6 +157,9 @@ def serve(disk: Disk, port: int, cfg: Config | None = None, host: str = "127.0.0
         for key, events in sel.select(wait / 1000):
             if key.data is None:
                 _accept(listener, server, sel, socks, time.monotonic_ns() // 1_000_000)
+                continue
+            if key.data is up:
+                _fail_stop(up.read)
                 continue
             if not events & selectors.EVENT_READ:  # writable only; every connection with output is tried below
                 continue
@@ -144,18 +174,89 @@ def serve(disk: Disk, port: int, cfg: Config | None = None, host: str = "127.0.0
             conn.inbuf += data
             if not data:  # the client sent all it will: run what came, send the replies, then close
                 conn.closing = True
-        try:
-            deadline = server.iterate(time.time_ns() // 1_000_000)
-        except OSError as e:  # fail-stop (DESIGN.md D14): send nothing, retry nothing
-            print(f"duraq: disk error, exiting: {e!r}", file=sys.stderr, flush=True)
-            os._exit(70)
+        deadline = _fail_stop(server.iterate, time.time_ns() // 1_000_000)
         mono = time.monotonic_ns() // 1_000_000  # the stall timer must not follow jumps of the wall clock
+        if up:
+            up.connect(mono)
+            up.flush()
         for conn in list(server.conns):
             _send(conn, server, sel, socks, mono)
     for sock, _ in socks.values():
         sock.close()
+    if up and up.sock:
+        up.sock.close()
     listener.close()
     disk.close()
+
+
+def _fail_stop(fn, *args):
+    try:
+        return fn(*args)
+    except OSError as e:  # fail-stop (DESIGN.md D14): send nothing, retry nothing
+        print(f"duraq: disk error, exiting: {e!r}", file=sys.stderr, flush=True)
+        os._exit(70)
+
+
+class _Upstream:
+    """A follower's connection to its leader: connect, hello, frames into the Follower, acks out at once."""
+
+    def __init__(self, addr: str, disk: Disk, cfg: Config, sel) -> None:
+        host, port = addr.rsplit(":", 1)
+        self.addr, self.sel, self.sock, self.out = (host, int(port)), sel, None, bytearray()
+        self.retry = self.heard = 0  # monotonic ms: when to connect again; when the leader last sent bytes
+        self.follower = replica.Follower(disk, cfg, self.send)
+
+    def connect(self, mono: int) -> None:
+        if self.sock and mono - self.heard > 3 * replica.BEAT_MS:  # a live leader sends at least every BEAT_MS
+            self.close()
+        if self.sock or mono < self.retry:
+            return
+        self.retry = mono + WAKE_MS
+        try:  # shortcut: a blocking connect stalls the NOT_LEADER replies for up to 1 s while the leader is away
+            self.sock = socket.create_connection(self.addr, timeout=1)
+            self.sock.setblocking(False)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            self.sock = None
+            return
+        self.sel.register(self.sock, selectors.EVENT_READ, self)
+        self.out.clear()
+        self.heard = mono
+        self.send(self.follower.hello())
+
+    def send(self, data: bytes) -> None:
+        self.out += data
+        self.flush()
+
+    def flush(self) -> None:
+        try:
+            del self.out[:self.sock.send(self.out) if self.sock and self.out else 0]
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.close()
+
+    def read(self) -> None:
+        try:
+            data = self.sock.recv(1 << 20)
+        except BlockingIOError:
+            return
+        except OSError:  # a reset
+            data = b""
+        if not data:
+            return self.close()
+        self.heard = time.monotonic_ns() // 1_000_000
+        try:
+            self.follower.receive(data)
+        except (ValueError, protocol.FrameError) as e:  # not what a leader sends: connect again
+            print(f"duraq: bad frame from the leader: {e}", file=sys.stderr, flush=True)
+            self.close()
+
+    def close(self) -> None:
+        if self.sock:
+            self.sel.unregister(self.sock)
+            self.sock.close()
+            self.sock = None
 
 
 def _accept(listener, server, sel, socks, mono) -> None:
@@ -188,7 +289,7 @@ def _send(conn, server, sel, socks, mono) -> None:
     except OSError:
         return _drop(conn, server, sel, socks)
     del conn.out[:sent]
-    if sent or not conn.out:
+    if sent or not conn.out and not conn.held:  # held replies may wait for a follower that is gone
         socks[conn][1] = mono
     if conn.closing and not conn.inbuf and not conn.held and not conn.out or mono - socks[conn][1] > STALL_MS:
         return _drop(conn, server, sel, socks)

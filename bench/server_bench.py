@@ -9,11 +9,14 @@ B7   64 closed-loop clients that only enqueue, on a server that recovered 100,00
      garbage collector on, frozen after recovery (gc.freeze), and off. Loop-time histogram and GC pauses.
 B10  B3 (closed loop, then open loop at its own best rate) with the same server loop over a sqlite3 table
      (bench/sqlite_engine.py), journal modes wal and delete, PRAGMA fullfsync=ON.
+B12  B3 in mode full (closed loop, then open loop), alone and with a follower: a second process,
+     `python -m duraq serve --follow`, on loopback, on the same drive. A reply waits for the follower's sync too.
+     Each run starts once the follower is in sync (its UNSYNCED file is gone).
 
 The server runs in a child process; each loop iteration is timed (Server.iterate and the commit in it), and the
 records of each commit are counted. Raw results: quantile sketches (1,001 points, the last is the maximum).
 
-    python bench/server_bench.py b3|b7|b10 [--runs 5] [--seconds 4]
+    python bench/server_bench.py b3|b7|b10|b12 [--runs 5] [--seconds 4]
     python bench/server_bench.py --table bench/results/b3-TIME.json.gz
 """
 
@@ -114,15 +117,28 @@ def summarize(raw: dict, span: tuple[int, int]) -> dict:
 
 
 class Served:
-    def __init__(self, root: str, engine: str, sync: str, gc_mode: str = "on") -> None:
+    def __init__(self, root: str, engine: str, sync: str, gc_mode: str = "on", follower: str | None = None) -> None:
         self.out = os.path.join(root, "server.json")
         self.proc = subprocess.Popen([sys.executable, __file__, "--serve", root, engine, sync, gc_mode, self.out],
                                      stdout=subprocess.PIPE, text=True)
         self.port = int(re.search(r":(\d+),", self.proc.stdout.readline()).group(1))
+        self.follower = None
+        if follower:  # the follower's directory; its first line comes after it made UNSYNCED
+            self.follower = subprocess.Popen([sys.executable, "-m", "duraq", "serve", "--dir", follower, "--port", "0",
+                                              "--follow", f"127.0.0.1:{self.port}"], stdout=subprocess.PIPE, text=True,
+                                             cwd=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+            self.follower.stdout.readline()
+            began = time.monotonic()
+            while os.path.exists(os.path.join(follower, "UNSYNCED")):
+                assert time.monotonic() - began < 30, "the follower did not get in sync"
+                time.sleep(0.01)
 
     def stop(self) -> dict:
         self.proc.send_signal(signal.SIGTERM)
         assert self.proc.wait(60) == 0
+        if self.follower:
+            self.follower.send_signal(signal.SIGTERM)
+            assert self.follower.wait(60) == 0
         with open(self.out) as f:
             return json.load(f)
 
@@ -270,8 +286,9 @@ def split(n: int) -> list[int]:
 
 # The benchmarks.
 
-def run_closed(pool, root_dir, engine, sync, clients, seconds, only_enqueue=False, gc_mode="on", preload=0):
-    with tempfile.TemporaryDirectory(dir=root_dir) as root:
+def run_closed(pool, root_dir, engine, sync, clients, seconds, only_enqueue=False, gc_mode="on", preload=0,
+               follow=False):
+    with tempfile.TemporaryDirectory(dir=root_dir) as root, tempfile.TemporaryDirectory(dir=root_dir) as follower:
         if preload:
             disk = RealDisk(root, sync="none")
             e = open_engine(disk, Config(max_jobs=10_000_000))
@@ -282,7 +299,7 @@ def run_closed(pool, root_dir, engine, sync, clients, seconds, only_enqueue=Fals
             e.commit()
             disk.close()
         load = os.getloadavg()
-        served = Served(root, engine, sync, gc_mode)
+        served = Served(root, engine, sync, gc_mode, follower if follow else None)
         try:
             parts = generate(pool, closed, served.port, [(c, seconds, only_enqueue) for c in split(clients)])
         finally:
@@ -291,10 +308,10 @@ def run_closed(pool, root_dir, engine, sync, clients, seconds, only_enqueue=Fals
             "server": summarize(raw, window(parts))}
 
 
-def run_open(pool, root_dir, engine, rate, seconds):
-    with tempfile.TemporaryDirectory(dir=root_dir) as root:
+def run_open(pool, root_dir, engine, rate, seconds, follow=False):
+    with tempfile.TemporaryDirectory(dir=root_dir) as root, tempfile.TemporaryDirectory(dir=root_dir) as follower:
         load = os.getloadavg()
-        served = Served(root, engine, "full")
+        served = Served(root, engine, "full", follower=follower if follow else None)
         try:
             parts = generate(pool, open_loop, served.port, [(16, rate / GENERATORS, seconds)] * GENERATORS)
         finally:
@@ -312,7 +329,7 @@ def best_rate(rows: list[dict]) -> float:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("which", nargs="?", choices=["b3", "b7", "b10"])
+    parser.add_argument("which", nargs="?", choices=["b3", "b7", "b10", "b12"])
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--dir", default=None)
@@ -327,25 +344,26 @@ def main() -> None:
     result = {"meta": machine(), "runs": args.runs, "seconds": args.seconds, "rows": []}
     rows = result["rows"]
     with multiprocessing.get_context("spawn").Pool(GENERATORS) as pool:
-        if args.which in ("b3", "b10"):
-            engines = [("duraq", "full"), ("duraq", "none")] if args.which == "b3" else \
-                      [("sqlite-wal", "full"), ("sqlite-delete", "full")]
-            for engine, sync in engines:
+        if args.which in ("b3", "b10", "b12"):
+            engines = {"b3": [("duraq", "full"), ("duraq", "none")], "b12": [("duraq", "full"), ("follower", "full")],
+                       "b10": [("sqlite-wal", "full"), ("sqlite-delete", "full")]}[args.which]
+            for label, sync in engines:
+                engine, follow = ("duraq", True) if label == "follower" else (label, False)
                 closed_rows = []
                 for clients in (1, 4, 16, 64, 256):
                     for _ in range(args.runs):
-                        row = run_closed(pool, args.dir, engine, sync, clients, args.seconds)
-                        closed_rows.append(row | {"kind": "closed", "engine": engine, "sync": sync})
-                        print(engine, sync, clients, row["jobs"], f"load {row['load'][0]:.0f}", flush=True)
+                        row = run_closed(pool, args.dir, engine, sync, clients, args.seconds, follow=follow)
+                        closed_rows.append(row | {"kind": "closed", "engine": label, "sync": sync})
+                        print(label, sync, clients, row["jobs"], f"load {row['load'][0]:.0f}", flush=True)
                 rows += closed_rows
                 if sync == "none":
                     continue
                 top = best_rate(closed_rows)
                 for share in (0.5, 0.8, 0.95):
                     for _ in range(args.runs):
-                        row = run_open(pool, args.dir, engine, top * share, args.seconds)
-                        rows.append(row | {"kind": "open", "engine": engine, "sync": sync, "share": share})
-                        print(engine, "open", share, row["jobs"], f"load {row['load'][0]:.0f}", flush=True)
+                        row = run_open(pool, args.dir, engine, top * share, args.seconds, follow)
+                        rows.append(row | {"kind": "open", "engine": label, "sync": sync, "share": share})
+                        print(label, "open", share, row["jobs"], f"load {row['load'][0]:.0f}", flush=True)
         else:
             for gc_mode in ("on", "freeze", "off"):
                 for _ in range(args.runs):

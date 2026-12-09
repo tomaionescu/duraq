@@ -147,4 +147,4 @@ def test_ce_compaction_workload():
     print(f"\nCE compaction workload: {sum(counts.values())} crash states checked {counts} "
           f"in {time.perf_counter() - began:.1f} s")
     # A smaller crash model must fail here. Update the numbers on purpose when the workload or model changes.
-    assert counts == {"inside recovery": 1636, "after workload ops": 403}
+    assert counts == {"inside recovery": 2416, "after workload ops": 404}

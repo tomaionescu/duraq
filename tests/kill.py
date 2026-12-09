@@ -26,16 +26,17 @@ CFG = Config(max_attempts=4, backoff_base_ms=20, backoff_cap_ms=200, segment_byt
 LEASE_MS = 1000
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SERVE = ("import sys\nfrom duraq.disk import RealDisk\nfrom duraq.engine import Config\nfrom duraq.server import serve\n"
-         f"serve(RealDisk(sys.argv[1]), int(sys.argv[2]), Config(**{CFG.__dict__!r}))\n")
+         "follow = sys.argv[3] if len(sys.argv) > 3 else None\n"
+         f"serve(RealDisk(sys.argv[1]), int(sys.argv[2]), Config(**{CFG.__dict__!r}), follow=follow)\n")
 
 
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def start(root: str, port: int) -> tuple[subprocess.Popen, int]:
-    proc = subprocess.Popen([sys.executable, "-c", SERVE, root, str(port)], cwd=ROOT, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+def start(root: str, port: int, *follow: str) -> tuple[subprocess.Popen, int]:
+    proc = subprocess.Popen([sys.executable, "-c", SERVE, root, str(port), *follow], cwd=ROOT,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     line = proc.stdout.readline()
     match = re.search(r"127\.0\.0\.1:(\d+)", line)
     if not match:  # stop it first: its stderr ends only when it does
@@ -74,7 +75,7 @@ class Round:
         return reply
 
     def until_definite(self, client: Client, op: str, *args):
-        while (reply := self.call(client, op, *args)) is None:
+        while (reply := self.call(client, op, *args)) is None and self.working:  # a failed round ends, not hangs
             time.sleep(0.02)
         return reply
 
@@ -84,7 +85,7 @@ class Round:
             key = f"{p}.{i}".encode()
             with self.lock:
                 self.busy += 1
-            while (reply := self.until_definite(client, "enqueue", b"job " + key, key))[0] == "BUSY":
+            while (reply := self.until_definite(client, "enqueue", b"job " + key, key)) and reply[0] == "BUSY":
                 time.sleep(0.05)
             with self.lock:
                 self.busy -= 1
@@ -120,12 +121,23 @@ class Round:
                     self.until_definite(client, "dead_drop", job_id)
             time.sleep(0.3)
 
+    def cycle(self) -> None:
+        self.proc.kill()
+        self.proc.wait()
+        with self.lock:
+            self.history.append(("crash", now_ms()))
+        self.proc, _ = start(self.root, self.port)
+
     def run(self, cycles: int) -> list[str]:
         try:
             return self._run(cycles)
         finally:
             self.proc.kill()  # does nothing after a clean stop; after a failure no server outlives the round
             self.proc.wait()
+
+    def stop(self) -> None:
+        self.proc.terminate()
+        assert self.proc.wait(10) == 0
 
     def _run(self, cycles: int) -> list[str]:
         threads = [threading.Thread(target=self.produce, args=(p,)) for p in range(2)]
@@ -136,11 +148,7 @@ class Round:
         try:
             for _ in range(cycles):
                 time.sleep(self.rng.uniform(0.05, 0.5))
-                self.proc.kill()
-                self.proc.wait()
-                with self.lock:
-                    self.history.append(("crash", now_ms()))
-                self.proc, _ = start(self.root, self.port)
+                self.cycle()
             self.producing = False
             admin = Client(port=self.port, timeout=10)
             began = time.monotonic()
@@ -157,8 +165,7 @@ class Round:
         assert self.busy == 0
         dead = self.call(Client(port=self.port), "dead_list")
         assert dead and len(dead[1]) < 256, "the last dead_list must list every dead job"
-        self.proc.terminate()
-        assert self.proc.wait(10) == 0
+        self.stop()
         ops = {e[2]: e for e in self.history if e[0] == "invoke"}
         jobs = {op[4][1] for op in ops.values() if op[3] == "enqueue"}
         # Signs that the kills hit a busy server: enqueues that ran but lost their reply, and acks after a pause.

@@ -152,7 +152,7 @@ class Sim:
             self.disk = self.disk.crash_random(self.rng)
         self.counts["snapshot_restarts"] += any(name.endswith(".snap") for name in self.disk.names())
         self.start_server()
-        self.counts["recovery_repairs"] += self.disk.ops > 0  # a torn tail, a .tmp, covered files, a torn header
+        self.counts["recovery_repairs"] += self.disk.ops > 2  # more than its two syncs (7.1): it repaired
         lsn = self.engine.wal.last_lsn
         assert len(self.log) <= lsn <= len(self.log) + len(self.unsure), f"recovered to LSN {lsn}"
         self.log += self.unsure[:lsn - len(self.log)]
@@ -352,7 +352,8 @@ class Sim:
         assert self.time < self.limit, f"the queue did not drain in {self.limit} ms"
         if (self.up and not self.producing and not self.waiting
                 and all(job.state == DEAD for job in self.engine.state.jobs.values())
-                and set(self.server.conns) <= {link.conn for link in self.links.values() if link.server is self.server}):
+                and {conn for conn in self.server.conns if not conn.replica}
+                <= {link.conn for link in self.links.values() if link.server is self.server}):
             self.call("operator", "dead_list", (), self.end)
         else:
             self.at(100, self.check_drained)
@@ -363,8 +364,8 @@ class Sim:
         self.finished = True
 
 
-def run(seed: int, full: bool = False) -> Sim:
-    sim = Sim(seed, full)
+def run(seed: int, full: bool = False, cls=Sim) -> Sim:
+    sim = cls(seed, full)
     rng = sim.rng
     for p in range(rng.randint(1, 3)):
         n = rng.randint(5, 30)

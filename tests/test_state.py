@@ -176,9 +176,9 @@ def test_every_bit_flip_and_cut_is_refused():
         decoded(data + b"\0")
 
 
-def with_body(body, jobs=2, done=0, last_lsn=5, epoch=0, version=1, extra_len=0):
+def with_body(body, jobs=2, done=0, last_lsn=5, epoch=0, version=1, extra_len=0, paired=0):
     """A snapshot with valid CRCs around a body encode would not write."""
-    head = SNAP_HEADER.pack(b"DURAQSNP", version, 0, zlib.crc32(body), last_lsn, epoch, jobs, done,
+    head = SNAP_HEADER.pack(b"DURAQSNP", version, paired, zlib.crc32(body), last_lsn, epoch, jobs, done,
                             len(body) + extra_len)
     return head + struct.pack("<I", zlib.crc32(head)) + body
 
@@ -189,7 +189,7 @@ def entry(job_id, state=READY, key=b"", payload=b"p"):
 
 @pytest.mark.parametrize("data", [
     with_body(entry(1) + entry(3), version=2),
-    with_body(entry(1) + entry(3), epoch=1),  # epochs come with replication (M6)
+    with_body(entry(1) + entry(3), paired=2),  # paired is 0 or 1; until M6 this case was epoch=1 (DESIGN.md 11.6)
     with_body(entry(1) + entry(3), extra_len=1),  # body_len is not the length of the body
     with_body(entry(3) + entry(1)),  # job ids out of order
     with_body(entry(1) + entry(1)),  # a repeated job id

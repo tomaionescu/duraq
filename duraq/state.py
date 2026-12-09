@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from duraq.wal import Corruption
 
 READY, LEASED, DEAD = 0, 1, 2  # job states
-R_ENQUEUE, R_LEASE, R_ACK, R_RETRY, R_DEAD, R_DROP = 1, 2, 3, 4, 5, 6  # record types
+R_ENQUEUE, R_LEASE, R_ACK, R_RETRY, R_DEAD, R_DROP, R_EPOCH = 1, 2, 3, 4, 5, 6, 7  # record types
 WINDOW = 65536  # completed keyed jobs whose keys are remembered (format constant)
 
 ENQUEUE = struct.Struct("<QB")  # now_ms, key_len; then the key, then the job payload
@@ -21,6 +21,7 @@ LEASE = struct.Struct("<QIQ")  # job_id, attempt, deadline_ms
 JOB_ID = struct.Struct("<Q")  # ACK and DROP
 RETRY = struct.Struct("<QQB")  # job_id, ready_at_ms, reason
 DEAD_RECORD = struct.Struct("<QB")  # job_id, reason
+EPOCH = struct.Struct("<IB")  # epoch, paired (DESIGN.md 13)
 SNAP_MAGIC = b"DURAQSNP"
 SNAP_HEADER = struct.Struct("<8sHHIQIIIQ")  # without the trailing header_crc
 SNAP_BODY = SNAP_HEADER.size + 4  # offset of the body
@@ -45,6 +46,9 @@ class State:
         self.done: deque[tuple[int, bytes]] = deque()  # completed (job_id, key), oldest first
         self.bytes = 0  # payload and key bytes of live jobs
         self.leased = 0  # jobs in state LEASED
+        self.epoch = 0  # raised by each promote
+        self.paired = False  # a reply waits for the follower's sync too
+        self.epoch_lsn = 0  # the LSN of the record that began this epoch; 0 if it is in the snapshot (not stored)
 
     def apply(self, lsn: int, rtype: int, payload: bytes) -> None:
         """Apply one record. Raises Corruption if the record contradicts the state."""
@@ -77,6 +81,12 @@ class State:
             self.leased -= 1
         elif rtype == R_DROP:
             self._remove(self._job(lsn, JOB_ID.unpack(payload)[0], DEAD))
+        elif rtype == R_EPOCH:
+            epoch, paired = EPOCH.unpack(payload) if len(payload) == EPOCH.size else (-1, 0)
+            if epoch < self.epoch or paired > 1:
+                raise Corruption(f"record {lsn}", 0, f"epoch {epoch} after epoch {self.epoch}, or paired {paired}")
+            self.epoch_lsn = lsn if epoch > self.epoch else self.epoch_lsn
+            self.epoch, self.paired = epoch, bool(paired)
         else:
             raise Corruption(f"record {lsn}", 0, f"unknown record type {rtype}")
 
@@ -103,8 +113,8 @@ class State:
         body = b"".join([JOB_ENTRY.pack(j.id, j.state, j.attempts, j.time_ms, len(j.key), len(j.payload))
                          + j.key + j.payload for j in jobs]
                         + [DONE_ENTRY.pack(job_id, len(key)) + key for job_id, key in self.done])
-        head = SNAP_HEADER.pack(SNAP_MAGIC, 1, 0, zlib.crc32(body), last_lsn, 0, len(jobs), len(self.done),
-                                len(body))
+        head = SNAP_HEADER.pack(SNAP_MAGIC, 1, self.paired, zlib.crc32(body), last_lsn, self.epoch, len(jobs),
+                                len(self.done), len(body))
         return head + struct.pack("<I", zlib.crc32(head)) + body
 
     def decode(self, data: bytes, name: str) -> int:
@@ -116,9 +126,10 @@ class State:
         """
         if len(data) < SNAP_BODY or struct.unpack_from("<I", data, SNAP_HEADER.size)[0] != zlib.crc32(data[:44]):
             raise Corruption(name, 0, "bad snapshot header")
-        magic, version, reserved, body_crc, last_lsn, epoch, jobs, done, body_len = SNAP_HEADER.unpack_from(data)
-        if magic != SNAP_MAGIC or version != 1 or reserved != 0 or epoch != 0 or done > WINDOW:
+        magic, version, paired, body_crc, last_lsn, epoch, jobs, done, body_len = SNAP_HEADER.unpack_from(data)
+        if magic != SNAP_MAGIC or version != 1 or paired > 1 or done > WINDOW:
             raise Corruption(name, 0, "bad snapshot header")
+        self.epoch, self.paired = epoch, bool(paired)
         if body_len != len(data) - SNAP_BODY or zlib.crc32(data[SNAP_BODY:]) != body_crc:
             raise Corruption(name, SNAP_BODY, "bad snapshot body")
         pos, prev = SNAP_BODY, 0
