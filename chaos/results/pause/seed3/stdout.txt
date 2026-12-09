@@ -1,0 +1,1 @@
+duraq-pause-seed3-1796789826: jobs=600 faults=3 completed_once=592 lost=0 dup_complete=8 dup_unexplained=0 concurrent=0 lease_overlap=8 redelivered=0 worker_exits=0
