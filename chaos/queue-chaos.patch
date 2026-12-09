@@ -1,0 +1,33 @@
+diff --git a/chaos.py b/chaos.py
+index c46cea9..0fd2eaf 100644
+--- a/chaos.py
++++ b/chaos.py
+@@ -38,6 +38,9 @@ BACKENDS = {
+     "rabbitmq": dict(image="rabbitmq:3.13", port=5690, inner=5672, env={},
+                      url="amqp://guest:guest@127.0.0.1:5690//",
+                      probe="amqp", tries=240),
++    # duraq is its own job server, like Faktory: readiness = TCP connect from the host. The image is built first:
++    # docker build -t duraq:chaos -f chaos/Dockerfile . (in the duraq checkout)
++    "duraq": dict(image="duraq:chaos", port=7740, inner=7711, env={}, url="tcp://127.0.0.1:7740", probe=None),
+ }
+ CHECKER_VERSION = "0.6"
+ LATE_MS = 30_000  # a job whose first START comes this long after the last fault ended counts as a late start  # bump whenever classification logic changes; report.py never pools versions
+@@ -46,7 +49,7 @@ now_ms = lambda: int(time.time() * 1000)
+ # Network partitions go through Toxiproxy: workers -> proxy -> broker; the producer talks to the broker directly.
+ TOXIPROXY_IMAGE = "ghcr.io/shopify/toxiproxy:2.9.0"
+ TOXI_API = "http://127.0.0.1:8475"
+-PROXY_PORT = {"redis": 6395, "postgres": 5445, "mongo": 27445, "faktory": 7445, "rabbitmq": 5695}
++PROXY_PORT = {"redis": 6395, "postgres": 5445, "mongo": 27445, "faktory": 7445, "rabbitmq": 5695, "duraq": 7745}
+ NET = "queue-chaos-net"
+ # Process groups of every worker ever spawned. A crashed run must never leave workers behind:
+ # orphans keep consuming jobs from later runs on the same ports and silently corrupt results.
+@@ -734,6 +737,9 @@ def main():
+                 k, conn, cmd, key, ms, ts = line.rstrip("\n").split("\t")
+                 r.log("HOLD", f"{cmd} {key} {ms}ms", conn, int(ts))
+         broker_state = dump_broker(a.backend, cname)
++        os.makedirs(a.out, exist_ok=True)  # the broker's own output, read before the container is removed
++        logs = sh("docker", "logs", "-t", cname, check=False)
++        open(f"{a.out}/broker-docker.log", "w").write(logs.stdout + logs.stderr)
+         sh("docker", "rm", "-f", cname, TOXI_NAME, check=False)
+         sh("docker", "network", "rm", NET, check=False)
+     res = analyze(r.events, r.enqueued, r.end_ms, a.stuck_ms, a.contract)

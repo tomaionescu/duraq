@@ -1,0 +1,102 @@
+name: chaos
+
+# The outside checker (DESIGN.md 12 and 11.5): the pinned queue-chaos harness, patched with chaos/queue-chaos.patch,
+# runs the adapter chaos/adapter.py against duraq in a container. It needs Docker, so it runs here only.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "chaos/**"
+      - "!chaos/results/**"  # committing the outputs of a run must not start another
+      - ".github/workflows/chaos.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # with -o pipefail, so that a pipe into tee keeps the exit code
+
+jobs:
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # The settings of the harness's own study (its run_matrix.sh), with partitions longer than the 10 s lease.
+      COMMON: >-
+        --rate 20 --faults 3 --workers 3 --concurrency 4 --stuck-ms 10000 --pause-s 15 --partition-s 15
+        --fault-window 30 --drain 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: biplabku/queue-chaos
+          ref: d9b99426f2cb1d92f1c0fa6fdfea179f3e590ff1
+          path: queue-chaos
+          persist-credentials: false
+      - name: Versions
+        run: |
+          python3 --version
+          docker version --format 'docker {{.Server.Version}}'
+          git -C queue-chaos log -1 --format='queue-chaos %H %cd'
+      - name: Patch the harness with a duraq backend
+        run: git -C queue-chaos apply --verbose ../chaos/queue-chaos.patch
+      - name: Build the image
+        run: docker build -t duraq:chaos -f chaos/Dockerfile .
+      - name: Smoke test (the image serves, keeps its jobs across docker restart, and the adapter enqueues)
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          CHAOS_URL: tcp://127.0.0.1:7799
+        run: |
+          docker run -d --name duraq-smoke -p 7799:7711 duraq:chaos
+          code=0
+          python3 chaos/adapter.py enqueue 0 3 10 || code=$?
+          docker restart duraq-smoke
+          python3 - <<'PY' || code=$?
+          import time
+          from duraq.client import Client, Unknown
+          for _ in range(40):
+              try:
+                  reply = Client(port=7799).stats()
+                  break
+              except (OSError, Unknown):
+                  time.sleep(0.5)
+          else:
+              raise SystemExit("no reply for 20 s after docker restart")
+          print(reply)
+          assert reply[1]["jobs"] == 3, "3 jobs were enqueued before the restart"
+          PY
+          docker logs -t duraq-smoke
+          docker rm -f duraq-smoke
+          exit "$code"
+      - name: Run every fault with 3 seeds
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          chmod +x chaos/adapter.py
+          for fault in none kill term pause broker-restart partition mix; do
+            for seed in 1 2 3; do
+              out="chaos-out/$fault/seed$seed"
+              mkdir -p "$out"
+              echo "::group::$fault seed $seed"
+              code=0
+              # Raw output, unedited; the harness writes its own files to the same directory.
+              python3 queue-chaos/chaos.py --adapter "$PWD/chaos/adapter.py" --backend duraq --fault "$fault" \
+                --seed "$seed" $COMMON --out "$out" > "$out/stdout.txt" 2>&1 || code=$?
+              echo "$code" > "$out/exit_code"
+              cat "$out/stdout.txt"
+              echo "exit code $code"
+              echo "::endgroup::"
+            done
+          done
+      - name: Summary (fails on lost, concurrent or dup_unexplained, no verdict, a missed fault or a failed enqueue)
+        if: always()
+        run: python3 chaos/summary.py chaos-out | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: chaos-out
+          path: chaos-out/
+          if-no-files-found: error

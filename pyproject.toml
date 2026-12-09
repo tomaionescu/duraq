@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "duraq"
 version = "0.1.0"
-description = "A single-node durable job queue with its own write-ahead log, a TCP server and a blocking client (milestones M1 to M4)"
+description = "A single-node durable job queue with its own write-ahead log, a TCP server and a blocking client"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Toma Ionescu" }]

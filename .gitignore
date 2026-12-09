@@ -5,3 +5,4 @@ __pycache__/
 .hypothesis/
 dist/
 uv.lock
+.queue-chaos/

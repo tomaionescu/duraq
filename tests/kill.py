@@ -38,8 +38,9 @@ def start(root: str, port: int) -> tuple[subprocess.Popen, int]:
                             stderr=subprocess.PIPE, text=True)
     line = proc.stdout.readline()
     match = re.search(r"127\.0\.0\.1:(\d+)", line)
-    if not match:
-        raise RuntimeError(f"the server did not start: {line}{proc.stderr.read()}")
+    if not match:  # stop it first: its stderr ends only when it does
+        proc.kill()
+        raise RuntimeError(f"the server did not start: {line}{proc.communicate()[1]}")
     return proc, int(match.group(1))
 
 

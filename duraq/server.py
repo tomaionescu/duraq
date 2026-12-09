@@ -110,10 +110,10 @@ class Server:
         return True
 
 
-def serve(disk: Disk, port: int, cfg: Config | None = None) -> None:
-    """Recover the directory and serve on 127.0.0.1:port (0 picks a free port) until SIGTERM or SIGINT."""
+def serve(disk: Disk, port: int, cfg: Config | None = None, host: str = "127.0.0.1") -> None:
+    """Recover the directory and serve on host:port (0 picks a free port) until SIGTERM or SIGINT."""
     server = Server(open_engine(disk, cfg or Config()))
-    listener = socket.create_server(("127.0.0.1", port), backlog=1024)
+    listener = socket.create_server((host, port), backlog=1024)
     listener.setblocking(False)
     sel = selectors.DefaultSelector()
     sel.register(listener, selectors.EVENT_READ)
@@ -121,8 +121,8 @@ def serve(disk: Disk, port: int, cfg: Config | None = None) -> None:
     stop: list[int] = []
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda signum, frame: stop.append(signum))
-    print(f"duraq: serving on 127.0.0.1:{listener.getsockname()[1]}, last LSN {server.engine.wal.last_lsn}",
-          flush=True)
+    addr = listener.getsockname()  # the address really bound, and the port that 0 picked
+    print(f"duraq: serving on {addr[0]}:{addr[1]}, last LSN {server.engine.wal.last_lsn}", flush=True)
     deadline = None
     while not stop:
         wall = time.time_ns() // 1_000_000

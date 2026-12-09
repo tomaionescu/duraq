@@ -1,14 +1,14 @@
 # duraq
 
-duraq is a single-node durable job queue in Python, standard library only, that owns its storage. The storage engine, the queue core, a TCP server and a blocking client are built. The design is in [DESIGN.md](DESIGN.md).
+duraq is a single-node durable job queue in Python, standard library only, that owns its storage. The storage engine, the queue core, a TCP server and a blocking client are built, and an outside fault-injection checker is wired to it. The design is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
-Milestones M1 to M4 are built. M1 is the write-ahead log, its recovery, a simulated disk with a written power-loss model, a test that crashes the log after every disk operation, and a set of planted bugs that the tests must catch. M2 is the queue state machine and its policy, in process: jobs, leases, acks, retries with backoff, dead letters, idempotency keys, a seeded simulation of clients, workers and server crashes, and a history checker. M3 bounds the log: segment roll, snapshots, compaction, recovery from a snapshot and several segments, and `python -m duraq inspect DIR`. M4 puts it on the network: a wire protocol, a single-threaded server with group commit, a blocking client, a simulated network inside the simulation, and a test that kills the real server with SIGKILL and restarts it.
+Milestones M1 to M4 are built. M1 is the write-ahead log, its recovery, a simulated disk with a written power-loss model, a test that crashes the log after every disk operation, and a set of planted bugs that the tests must catch. M2 is the queue state machine and its policy, in process: jobs, leases, acks, retries with backoff, dead letters, idempotency keys, a seeded simulation of clients, workers and server crashes, and a history checker. M3 bounds the log: segment roll, snapshots, compaction, recovery from a snapshot and several segments, and `python -m duraq inspect DIR`. M4 puts it on the network: a wire protocol, a single-threaded server with group commit, a blocking client, a simulated network inside the simulation, and a test that kills the real server with SIGKILL and restarts it. M5 points an outside checker, [queue-chaos](https://github.com/biplabku/queue-chaos), at the server: a Docker image, an adapter, a small patch to the harness, and a CI workflow that runs every fault with 3 seeds. That workflow has not run yet; the local runs without Docker pass (below).
 
-The server listens on 127.0.0.1 only. There is no authentication, no TLS and no replication. The server does not accept connections while it is inside a commit; on macOS the listen queue held 129 connections, so a burst of more connects than that can be reset, and the client's first call on such a connection raises `Unknown` (a retry with the same key is safe). The server also keeps at most its descriptor limit minus 64 connections (for example 192 at a soft limit of 256) and closes the others at once, so the disk always has descriptors left; such a client sees `Unknown` too. M5 (an outside checker) and M6 (replication) are planned only.
+The server listens on 127.0.0.1 unless `--host` names another address; the Docker image uses 0.0.0.0. There is no authentication, no TLS and no replication, so do not expose it to a network you do not trust. The server does not accept connections while it is inside a commit; on macOS the listen queue held 129 connections, so a burst of more connects than that can be reset, and the client's first call on such a connection raises `Unknown` (a retry with the same key is safe). The server also keeps at most its descriptor limit minus 64 connections (for example 192 at a soft limit of 256) and closes the others at once, so the disk always has descriptors left; such a client sees `Unknown` too. M6 (replication) is planned only.
 
-Where the code differs from DESIGN.md, DESIGN.md sections 11.1 (M1), 11.2 (M2), 11.3 (M3) and 11.4 (M4) list each change.
+Where the code differs from DESIGN.md, DESIGN.md sections 11.1 (M1), 11.2 (M2), 11.3 (M3), 11.4 (M4) and 11.5 (M5) list each change.
 
 ## Quick start
 
@@ -56,17 +56,29 @@ Every reply is `(status, value)`. The second enqueue is `DUP` with the first job
 | `duraq/state.py` | `Job`, `State.apply` for the six record types (a record that contradicts the state raises `Corruption`), the window of 65,536 completed keys, `State.encode` and `State.decode` in the snapshot format (canonical: bytes that `decode` accepts encode back to themselves) | 149 |
 | `duraq/engine.py` | `Engine`: enqueue with idempotency key, lease with a deadline, ack, nack, expiry in `tick(now)`, backoff, dead letters, `dead_list`, `dead_drop`, `stats`, admission limits. `segment_bytes` must be above 24, the segment header. `commit` rolls the segment when it reaches `segment_bytes` (16 MiB) and compacts when the sealed segments reach `max(segment_bytes, 2 × snapshot)`. Every method returns `(reply, gate_lsn)`. `open_engine(disk, cfg)` recovers the directory into a new state | 163 |
 | `duraq/protocol.py` | The wire frame: `u32 total_len, u16 header_len`, a JSON header, raw payload bytes. Lengths are checked from the 6-byte prefix before any byte is buffered. Request and reply encoding for the seven ops | 109 |
-| `duraq/server.py` | `Server.iterate(wall_ms)`: one loop iteration without sockets (clamp the clock, `tick`, take requests one per connection in turn up to the batch limits, starting where the last iteration stopped, one commit, release the replies whose records are durable). `serve()`: the same on real sockets with `selectors`, one thread; per-connection bounds on unread and unsent bytes, counting the replies of the current iteration; a cap on connections; a client that stops reading is dropped after 10 s on the monotonic clock; a client that shuts down its sending side still gets every reply; a disk error ends the process with code 70 | 217 |
-| `duraq/client.py` | `Client`: blocking, one connection, 5 s timeout per socket operation, `pipeline()` for several requests per round trip. No reply: close the connection and raise `Unknown`, which names the call to retry and holds the replies that arrived before it. Any other exception inside a call also closes the connection | 103 |
-| `duraq/__main__.py` | `python -m duraq serve --dir DIR --port PORT`, with a lock on `DIR/LOCK`. `python -m duraq inspect DIR`: list each file with its LSN range, run recovery on a copy, print the counts and the SHA-256 of the canonical state. Exits 1 if recovery would refuse to start. `DIR` is not changed | 106 |
+| `duraq/server.py` | `Server.iterate(wall_ms)`: one loop iteration without sockets (clamp the clock, `tick`, take requests one per connection in turn up to the batch limits, starting where the last iteration stopped, one commit, release the replies whose records are durable). `serve()`: the same on real sockets with `selectors`, one thread, on the given address (default 127.0.0.1); per-connection bounds on unread and unsent bytes, counting the replies of the current iteration; a cap on connections; a client that stops reading is dropped after 10 s on the monotonic clock; a client that shuts down its sending side still gets every reply; a disk error ends the process with code 70 | 217 |
+| `duraq/client.py` | `Client`: blocking, one connection, 5 s timeout per socket operation, `pipeline()` for several requests per round trip. No reply: close the connection and raise `Unknown`, which names the call to retry and holds the replies that arrived before it. Any other exception inside a call also closes the connection | 104 |
+| `duraq/__main__.py` | `python -m duraq serve --dir DIR --port PORT [--host HOST] [--max-attempts N]`, with a lock on `DIR/LOCK`. `python -m duraq inspect DIR`: list each file with its LSN range, run recovery on a copy, print the counts and the SHA-256 of the canonical state. Exits 1 if recovery would refuse to start. `DIR` is not changed | 112 |
 | `tests/simdisk.py` | `SimDisk` and the crash model | 193 |
 | `tests/crashenum.py` | `enumerate_crashes` and the standard workload | 77 |
 | `tests/zoo.py` | The planted bugs and their runner | 171 |
 | `tests/sim.py` | The seeded simulation: scheduler, simulated clock, actors, a simulated network, the real server loop, server crashes, small segments, a count of each fault | 396 |
 | `tests/checker.py` | The history checker, rules H1 to H9, and a count of enqueues that ran but lost their reply | 159 |
-| `tests/kill.py` | KILL: the real server on the real disk, killed with SIGKILL and restarted, then the checker | 187 |
+| `tests/kill.py` | KILL: the real server on the real disk, killed with SIGKILL and restarted, then the checker | 188 |
 
-`tools/line_budget.py` counts these lines in CI and fails at 2,500 or more. After the M4 review (2026-12-09) `python tools/line_budget.py` printed `source 1234 (budget about 1,700), harness 1183 (budget about 800), together 2417 (limit: under 2,500)`.
+`tools/line_budget.py` counts these lines in CI and fails at 2,500 or more. After the M5 review (2026-12-09) `python tools/line_budget.py` printed `source 1241 (budget about 1,700), harness 1184 (budget about 800), together 2425 (limit: under 2,500)`.
+
+The glue to the outside checker is not counted in that budget (DESIGN.md 11.5 item 16):
+
+| File | Contents | Lines |
+|---|---|---|
+| `chaos/adapter.py` | The queue-chaos adapter: `enqueue START END WORK_MS` (one pipeline, key = job id) and `work WORKER_ID` (lease, `START`, sleep, `END`, then ack that attempt; on SIGTERM finish within the grace time, then `CANCEL` and nack) | 94 |
+| `chaos/queue-chaos.patch` | 7 lines for `chaos.py` at commit d9b9942: a `duraq` backend and a copy of the broker's log into the output directory | 33 |
+| `chaos/Dockerfile`, `.dockerignore` | `python:3.14-slim` by digest, `serve --dir /data --host 0.0.0.0 --port 7711 --max-attempts 1000` as a user that is not root, `STOPSIGNAL SIGKILL` | 14, 4 |
+| `chaos/local_check.py` | The harness's own `main()` against a local server, without Docker: restart is SIGKILL and a new `serve` on the same directory; SIGTERM stops what it started | 77 |
+| `chaos/summary.py` | The table of a directory of runs; fails on any `lost`, `concurrent` or `dup_unexplained`, a missed fault or a failed enqueue; prints what is needed to read a failure, and the limits of the verdict | 74 |
+| `.github/workflows/chaos.yml` | Build, smoke test, 7 faults × 3 seeds, summary, artifact | 102 |
+| `tests/test_chaos_local.py` | Short local runs that must pass, a planted adapter bug that must fail, the adapter alone, and `summary.py` | 227 |
 
 The engine reads no clock: time is an argument. `state.py`, `engine.py`, `wal.py` and `recovery.py` import only `struct`, `zlib`, `heapq`, `collections`, `dataclasses`, `typing` and each other. They build no sets and call no `id()`, `hash()`, `open()`, `__import__()`, `eval()` or `exec()`. A test checks this with an allowlist of imports.
 
@@ -118,7 +130,7 @@ Known limits of recovery (DESIGN.md 7.1):
 
 ## Tests
 
-All tests run with `uv run --with pytest --with hypothesis pytest -q`. On 2026-12-09 the suite printed `303 passed` on Python 3.10.4 and on Python 3.14.8 (`uv run --no-project --python 3.10 --with pytest --with hypothesis pytest -q`, and the same with 3.14). On a quiet machine it takes about 2 minutes; on the development machine under heavy load (load average 40 to 200) it took between 118 s and 381 s. M4 itself added 74 tests, its review 36 and the independent check after it 6; none was removed or weakened (DESIGN.md 11.4 item 31). A test that runs more than 120 s makes pytest print every thread's stack (`faulthandler_timeout`), so a hang shows where it is. The largest parts: the KILL round (24 to 26 s, mostly kills, restarts and the drain) and the zoo, which starts one pytest process per planted bug and per named test. CI runs the suite on Ubuntu and macOS with Python 3.10, 3.14 and 3.15. The server, client and KILL tests start processes and bind ports on 127.0.0.1. The 187 tests from before M4 are unchanged, except that the pinned DET hashes changed on purpose again (DESIGN.md 11.4 item 13), Z9 now names the CE queue test (11.4 item 16), and rule H4 of the checker was restated for a network (11.4 item 15); its hand-written bad history still fails. Before M4: the 120 tests of M1 and M2 were unchanged in M3, except that the pinned DET hashes changed on purpose (DESIGN.md 11.3 item 17) and the pinned crash-state count of the standard CE workload changed with a recovery fix (11.3 item 24).
+All tests run with `uv run --with pytest --with hypothesis pytest -q`. On 2026-12-09 the suite printed `303 passed` on Python 3.10.4 and on Python 3.14.8 (`uv run --no-project --python 3.10 --with pytest --with hypothesis pytest -q`, and the same with 3.14). With M5, and with `QUEUE_CHAOS` naming a patched checkout of the harness, it printed `320 passed in 163.23s` on Python 3.14.0 and `320 passed in 152.57s` on Python 3.10.21 (load average 12 to 55), with `uv run --no-project --python 3.14 --with pytest --with hypothesis pytest -q` and the same with 3.10; without `QUEUE_CHAOS` the 6 runs of the harness are skipped. M5, its review and the independent check after it added 17 tests (3 in `tests/test_server.py`, 14 in `tests/test_chaos_local.py`); one M5 test, `--max-attempts 0` refused, runs `serve` in a subprocess with a timeout instead of in process. `tests/test_chaos_local.py` and `tests/test_server.py` also printed `63 passed` on Python 3.15.2. On a quiet machine the suite took about 2 minutes before M5; the queue-chaos tests add about 32 s; on the development machine under heavy load (load average 40 to 200) it took between 118 s and 381 s. M4 itself added 74 tests, its review 36 and the independent check after it 6; none was removed or weakened (DESIGN.md 11.4 item 31). A test that runs more than 120 s makes pytest print every thread's stack (`faulthandler_timeout`), so a hang shows where it is. The largest parts: the KILL round (24 to 26 s, mostly kills, restarts and the drain) and the zoo, which starts one pytest process per planted bug and per named test. CI runs the suite on Ubuntu and macOS with Python 3.10, 3.14 and 3.15. The server, client and KILL tests start processes and bind ports on 127.0.0.1. The 187 tests from before M4 are unchanged, except that the pinned DET hashes changed on purpose again (DESIGN.md 11.4 item 13), Z9 now names the CE queue test (11.4 item 16), and rule H4 of the checker was restated for a network (11.4 item 15); its hand-written bad history still fails. Before M4: the 120 tests of M1 and M2 were unchanged in M3, except that the pinned DET hashes changed on purpose (DESIGN.md 11.3 item 17) and the pinned crash-state count of the standard CE workload changed with a recovery fix (11.3 item 24).
 
 | Kind | File | What it checks |
 |---|---|---|
@@ -144,8 +156,9 @@ All tests run with `uv run --with pytest --with hypothesis pytest -q`. On 2026-1
 | SIM full | `tests/test_sim.py` | 100 seeds with `max_jobs` 2 and `max_bytes` 20. Each seed must get `BUSY` at least once, drain, and break no rule |
 | DET | `tests/test_sim.py` | Seeds 3, 11 and 42 in two subprocesses with `PYTHONHASHSEED` 0 and 987654 give the same history hashes, and the hashes are pinned. The import allowlist of DESIGN.md 11.2 item 24 |
 | PROTOCOL | `tests/test_protocol.py` | Request and reply round trips (hypothesis); every cut of a frame waits for more bytes; every changed byte and arbitrary bytes give only `FrameError`, a frame that waits, or `ValueError`; hostile lengths are refused from the 6-byte prefix; bad headers (not an object, an id that is `true`, `-1`, `1.0`, `"7"` or above 2^63, 60,000 nested brackets) and bad arguments; lists cut at 256 jobs; `lease_ms` relative to the server's clock |
-| SERVER | `tests/test_server.py` | Without sockets: a pipeline shares one commit and replies in order; no reply leaves when the commit fails; a partial frame waits; a bad frame gets `BAD_REQUEST` and closes; bad arguments keep the connection; batch limits by records and bytes, with connections served in turn; no request runs for a connection with more than 1 MiB unsent; the clock clamp; one accept event takes every waiting connection. With the real server in a subprocess on port 0: a client round trip and a clean restart; a server stopped with SIGSTOP gives `Unknown` after the timeout, and the retry with the same key gets `DUP` and the same job; a refused connection is `OSError`, not `Unknown`; a cut frame harms no one; a client that stops reading stalls no one and is dropped; a disk error ends the process with 70 and no reply; a missing directory or a taken port exits with 2; SIGTERM exits 0 and frees the port |
+| SERVER | `tests/test_server.py` | Without sockets: a pipeline shares one commit and replies in order; no reply leaves when the commit fails; a partial frame waits; a bad frame gets `BAD_REQUEST` and closes; bad arguments keep the connection; batch limits by records and bytes, with connections served in turn; no request runs for a connection with more than 1 MiB unsent; the clock clamp; one accept event takes every waiting connection. With the real server in a subprocess on port 0: a client round trip and a clean restart; a server stopped with SIGSTOP gives `Unknown` after the timeout, and the retry with the same key gets `DUP` and the same job; a refused connection is `OSError`, not `Unknown`; a cut frame harms no one; a client that stops reading stalls no one and is dropped; a disk error ends the process with 70 and no reply; a missing directory or a taken port exits with 2; SIGTERM exits 0 and frees the port; `serve` binds 127.0.0.1 unless `--host` names another address; `--max-attempts` sets when a job is dead, and a value below 1 is refused |
 | KILL | `tests/test_kill.py`, `tests/kill.py` | One round of 20 SIGKILLs of the real server at random moments, with real clients; restart on the same port; drain; the checker on the whole history. Process crash only |
+| JUDGE | `tests/test_chaos_local.py` | With `QUEUE_CHAOS`: the pinned queue-chaos harness against a local server (below), six short runs: a mix of kill, term, pause and restart that must pass, with each restart recovering the jobs and a worker running several jobs at once; a run without faults that completes each job once; a `term` run that must print `CANCEL` and nack; a partition that is not counted; SIGTERM that stops the server and the workers; and an adapter that acks before `START`, which must lose jobs. Without the harness: a worker that leases its own job again acks only its own run, and `summary.py` fails a run with a missed fault, a failed enqueue, no exit code, a `dup_unexplained` job or an empty directory, and an enqueue that is run again exits 0 on `DUP` |
 | ZOO | `tests/test_zoo.py` | Each planted bug makes its named test fail, and each named test passes on an unchanged copy |
 
 The standard CE workload is 20 commits of 1 to 5 records, sizes 0 to 700 bytes, seed 1. Measured with `uv run --with pytest --with hypothesis pytest -q -s tests/test_crash_wal.py::test_ce_standard_workload`, after the M3 review (it was 2,431 inside recovery before recovery step 5 synced its unlink):
@@ -201,7 +214,65 @@ Before M3, `uv run python bench/sim_bench.py --runs 1 --seeds 10000` ran seeds 0
 
 That is 1,000 kills in 50 fresh directories, 34,671 jobs, 111,587 replies, 4,128 calls whose outcome was unknown because a kill cut them, and 13,066 calls refused while the server was down (nothing was sent). 698 enqueues ran but lost their reply to a kill, and their retry found the job (`DUP`); 3,730 acks were answered `STALE` because the lease had ended. Every round drained and broke no rule. The full output is in `bench/results/kill-2026-12-09.txt`. KILL never kills during recovery: a restart waits for the server's first line, which comes after recovery; SIM and CE crash inside recovery. The suite runs one round of 20 kills (`tests/test_kill.py`) and requires lost replies, `STALE` acks, more than 50 jobs and a snapshot file, so a loop that sends SIGTERM, never pauses or never compacts fails it.
 
-CI is configured in `.github/workflows/ci.yml` (Ubuntu and macOS, Python 3.10, 3.14 and 3.15). Its first run, on 2026-12-08, passed on all six jobs. That was before M3; CI has not run on the M3 or M4 code. CI also runs `tools/line_budget.py`. On Linux, `RealDisk` uses `os.fsync` and the Z0 entry is skipped.
+CI is configured in `.github/workflows/ci.yml` (Ubuntu and macOS, Python 3.10, 3.14 and 3.15). Its first run, on 2026-12-08, passed on all six jobs. That was before M3; CI has not run on the M3, M4 or M5 code. The M5 tests have run only on macOS, never on Linux, and the Docker image has never been built. CI also runs `tools/line_budget.py`, and checks out the pinned queue-chaos with its patch so that the queue-chaos tests run (`QUEUE_CHAOS=.queue-chaos`). On Linux, `RealDisk` uses `os.fsync` and the Z0 entry is skipped.
+
+## The outside checker: queue-chaos
+
+[queue-chaos](https://github.com/biplabku/queue-chaos) is a fault-injection harness for job queues, written by someone else. It starts the broker in Docker, runs workers through an adapter, injects faults, and judges the timeline that the workers print. It does not read duraq's code or files. duraq uses it at commit d9b99426f2cb1d92f1c0fa6fdfea179f3e590ff1 (version 1.1.1) with a patch of 7 lines (`chaos/queue-chaos.patch`), because the harness has no option for a broker that is not in its table. The patch adds a `duraq` backend and saves the broker's log; nothing in the verdict code is changed. DESIGN.md 11.5 lists what the harness requires and every difference from the plan.
+
+What it judges, per job: `lost` (never completed), `concurrent` (two runs overlapped while no worker was frozen past its lease), and `dup_unexplained` (completed twice with no kill, pause, restart or partition to explain it). `dup_complete`, `lease_overlap` and `redelivered` are reported and allowed. The run fails if any of the three is above zero; the harness's own exit code covers only the first two, so `chaos/summary.py` checks the third. It also fails a run in which a fault was not injected (the harness logs `FAULT_ERROR` and goes on) or an enqueue failed (`ENQ_RETRY`: the producer stalls, and duplicates of those jobs are excused), and it prints the limits below under its table.
+
+What it cannot judge here (DESIGN.md section 12 and 11.5 item 15):
+
+- A broker restart is a process crash (`STOPSIGNAL SIGKILL`). The page cache survives, so it cannot find a missing sync. With the sync planted out of the log (Z1), the local restart runs passed. Durability under power loss rests on CE and SIM alone.
+- In the container the server runs on Linux, so `F_FULLFSYNC` is never used there.
+- The producer is never cut off and is held back during a restart, so no enqueue is ever retried after an unknown outcome. With the idempotency key dropped by the server (Z23), the runs passed.
+- A duplicate near a restart is explained by its rules. A recovery that forgot every ack made 376 jobs run twice in one restart run, and the run passed.
+- So it judges leases, redelivery, reconnection, worker shutdown and recovery of the queue as a whole, from outside. With the study settings the term and mix runs below printed no `CANCEL`: the jobs end within the grace time. The `CANCEL` and nack path runs in the short `term` test below. It is a small project; its verdict is an outside opinion, not an authority.
+
+**Results in CI: pending.** `.github/workflows/chaos.yml` runs none, kill, term, pause, broker-restart, partition and mix with seeds 1 to 3 on Ubuntu, with the harness's study settings (`--rate 20 --faults 3 --workers 3 --concurrency 4 --stuck-ms 10000 --pause-s 15 --partition-s 15 --fault-window 30 --drain 60`). It has not run yet. Its outputs will be committed unedited under `chaos/results/`, failures included.
+
+**Local results, without Docker.** Docker does not run on the development machine. `chaos/local_check.py` runs the harness's own code against a local `python -m duraq serve`; only the Docker calls are replaced, and a restart is SIGKILL and a new `serve` on the same directory. Partitions need Toxiproxy and are not emulated, so `mix` here draws from kill, term, pause and broker-restart. On 2026-12-09, after the review fixes, Python 3.14.0 on macOS, load average 8 to 12, the same settings as CI, 6 lanes in parallel (each lane with its own copy of the harness and its own `QC_INSTANCE`, because the harness keeps one pidfile per instance), each run as
+
+```
+mkdir -p OUT/FAULT/seedSEED
+python chaos/local_check.py QUEUE_CHAOS_DIR --fault FAULT --seed SEED --rate 20 --faults 3 --workers 3 \
+  --concurrency 4 --stuck-ms 10000 --pause-s 15 --partition-s 15 --fault-window 30 --drain 60 \
+  [--mix kill,term,pause,broker-restart] --out OUT/FAULT/seedSEED > OUT/FAULT/seedSEED/stdout.txt 2>&1
+echo $? > OUT/FAULT/seedSEED/exit_code
+python chaos/summary.py OUT
+```
+
+| Fault | Seed | Exit | Jobs | Faults | Completed once | lost | concurrent | dup_unexplained | dup_complete | lease_overlap | redelivered |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| none | 1, 2, 3 | 0 | 600 each | 0 | 600 each | 0 | 0 | 0 | 0 | 0 | 0 |
+| kill | 1 | 0 | 600 | 3 | 600 | 0 | 0 | 0 | 0 | 0 | 0 |
+| kill | 2 | 0 | 600 | 3 | 599 | 0 | 0 | 0 | 1 | 0 | 11 |
+| kill | 3 | 0 | 600 | 3 | 600 | 0 | 0 | 0 | 0 | 0 | 12 |
+| term | 1, 2, 3 | 0 | 600 each | 3 | 600 each | 0 | 0 | 0 | 0 | 0 | 0 |
+| pause | 1 | 0 | 600 | 3 | 592 | 0 | 0 | 0 | 8 | 4 | 0 |
+| pause | 2 | 0 | 600 | 3 | 592 | 0 | 0 | 0 | 8 | 4 | 0 |
+| pause | 3 | 0 | 600 | 3 | 588 | 0 | 0 | 0 | 12 | 12 | 0 |
+| broker-restart | 1, 2, 3 | 0 | 600 each | 3 | 600 each | 0 | 0 | 0 | 0 | 0 | 0 |
+| mix | 1 | 0 | 600 | 3 | 600 | 0 | 0 | 0 | 0 | 0 | 0 |
+| mix | 2 | 0 | 600 | 3 | 592 | 0 | 0 | 0 | 8 | 4 | 0 |
+| mix | 3 | 0 | 600 | 3 | 600 | 0 | 0 | 0 | 0 | 0 | 8 |
+
+`summary.py` printed `None of 18 runs is bad: no lost, concurrent or dup_unexplained job, no missed fault, no failed enqueue.`, with no worker exit and no enqueue retry. Each restart recovered the jobs of the server before it (for broker-restart seed 1 the servers started at LSN 0, 174, 1,048 and 1,599). Earlier full sets of the same 18 runs, before the review fixes, passed too. The duplicates are expected: a killed worker's jobs run again after their lease ends (10 s), and a worker paused for 15 s finishes jobs whose leases were already given to another worker. `dup_complete`, `lease_overlap` and `redelivered` depend on timing and change from run to run (kill seed 1 had 4 duplicates in one earlier set and none here); `lost`, `concurrent` and `dup_unexplained` were 0 in every clean run.
+
+**The verdict can fail.** Bugs planted in copies, each one line, run with `local_check.py`, the settings above and seed 1, on 2026-12-09 after the review fixes:
+
+| Planted bug | The change | Fault | Exit | Result |
+|---|---|---|---|---|
+| The adapter acks before it prints `START` | `client.ack(job_id, attempt)` before `emit("START", ...)` in `chaos/adapter.py` | `kill --phase start` | 1 | caught: `lost=7` (5 to 7 over three runs) |
+| The server's lease lasts 1 ms | `deadline = now + 1` in `Engine.lease` | none, `--rate 2 --work-ms 3000` | 1 | caught: `concurrent=12 dup_unexplained=60` (concurrent 12 to 16 over three runs) |
+| The same, at the study rate | the same | none | 0 | caught by `summary.py` only: `dup_unexplained=600`. In one run of the review the producer stalled instead (20 jobs, `ENQ_RETRY` lines); `summary.py` now fails that too |
+| The adapter never acks | `client.ack(*done[0])` replaced by `0` | none | 0 | caught by `summary.py` only: `dup_unexplained=600` |
+| The server drops the idempotency key (Z23) | the enqueue key replaced by `b""` in `protocol.request_args` | broker-restart; kill | 0; 0 | not caught |
+| The log never syncs (Z1) | the segment sync removed from `Wal.commit` | broker-restart | 0 | not caught |
+| Recovery skips every ACK record | `if lsn > snap_lsn and rtype != 3:` in `recovery.py` | broker-restart | 0 | not caught: `dup_complete=376` (372 in another run), all explained by the restarts |
+
+The test suite runs a short form when `QUEUE_CHAOS` names a patched checkout (CI sets it): six runs of the harness and the first planted bug (`tests/test_chaos_local.py`, JUDGE in the table above). On 2026-12-09 `QUEUE_CHAOS=QC uv run --with pytest --with hypothesis pytest -q tests/test_chaos_local.py` printed `10 passed in 32.09s` (Python 3.14.0, load average 7 to 10): about 6 to 7 s for each run of the harness, 3 s for the adapter alone.
 
 ## Bug zoo
 
@@ -573,6 +644,14 @@ uv run python bench/memory_bench.py                        # B6, writes bench/re
 uv run python bench/sim_bench.py                           # B8 (simulator), writes bench/results/b8-TIME.json
 uv run python -m duraq inspect DIR                         # list, verify and hash a data directory
 uv run python -m duraq serve --dir DIR --port 7711         # serve DIR on 127.0.0.1:7711 until SIGTERM or Ctrl-C
+uv run python -m duraq serve --dir DIR --host 0.0.0.0 --port 7711 --max-attempts 1000   # as in the Docker image
+git clone https://github.com/biplabku/queue-chaos QC && git -C QC checkout d9b99426f2cb1d92f1c0fa6fdfea179f3e590ff1
+git -C QC apply "$PWD/chaos/queue-chaos.patch"            # the duraq backend for the harness
+mkdir -p OUT/kill/seed1                                    # one local run, no Docker, saved as chaos.yml saves it:
+uv run python chaos/local_check.py QC --fault kill --seed 1 --out OUT/kill/seed1 > OUT/kill/seed1/stdout.txt 2>&1; echo $? > OUT/kill/seed1/exit_code
+uv run python chaos/summary.py OUT                         # the table of OUT/FAULT/SEED; exit 1 on a bad run
+QUEUE_CHAOS=QC uv run --with pytest --with hypothesis pytest -q tests/test_chaos_local.py
+docker build -t duraq:chaos -f chaos/Dockerfile .          # the image (CI only: Docker is not used on the development machine)
 PYTHONPATH=.:tests uv run python tests/kill.py 50 20       # KILL: 50 rounds of 20 SIGKILLs, then the checker
 uv run python bench/server_bench.py b3                     # B3, writes bench/results/b3-TIME.json.gz (also b7, b10)
 uv run --no-project python tools/line_budget.py            # the line budget CI checks
@@ -599,7 +678,7 @@ It runs recovery on a copy, so it never truncates or removes anything in `DIR`. 
 
 ## Not built yet
 
-Everything after M4 in DESIGN.md section 11 is planned: an outside checker (M5) and replication (M6). Admission by log size was not built; compaction bounds the log instead (above). The server has no authentication, no TLS, and no option to listen on an address other than 127.0.0.1.
+Replication (M6) is planned. The first CI run of the queue-chaos workflow (M5) has not happened, and its outputs are not committed yet. Admission by log size was not built; compaction bounds the log instead (above). The server has no authentication and no TLS.
 
 ## License
 

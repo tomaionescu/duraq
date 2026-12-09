@@ -1,6 +1,7 @@
 """The line budget of DESIGN.md 1.2: about 1,700 lines of source and about 800 lines of test harness, under 2,500
 together. Lines are physical lines, as `wc -l` counts them. The harness is the files of DESIGN.md 4.2 plus the
-KILL driver; test_*.py files are not counted. Exits with 1 if the two together are 2,500 or more.
+KILL driver; test_*.py files are not counted, nor chaos/ (the queue-chaos adapter, its local check and the summary
+of its runs, DESIGN.md 11.5), which is glue to an outside checker. Exits with 1 if the two together are 2,500 or more.
 
     python tools/line_budget.py
 """

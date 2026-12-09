@@ -1,0 +1,4 @@
+# The image of chaos/Dockerfile needs duraq/ only.
+*
+!duraq/
+**/__pycache__

@@ -24,6 +24,16 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv run --no-project python tools/line_budget.py
-      # Includes tests/test_zoo.py, which plants each bug in a copy and requires its test to fail, and the short KILL
-      # test, which starts the server and kills it.
+      # The pinned queue-chaos harness with the duraq backend, for tests/test_chaos_local.py (DESIGN.md 11.5).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: biplabku/queue-chaos
+          ref: d9b99426f2cb1d92f1c0fa6fdfea179f3e590ff1
+          path: .queue-chaos
+          persist-credentials: false
+      - run: git -C .queue-chaos apply ../chaos/queue-chaos.patch
+      # Includes tests/test_zoo.py, which plants each bug in a copy and requires its test to fail, the short KILL
+      # test, which starts the server and kills it, and the short local run of queue-chaos.
       - run: uv run --with pytest --with hypothesis pytest -q
+        env:
+          QUEUE_CHAOS: .queue-chaos

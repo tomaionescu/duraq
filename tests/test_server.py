@@ -230,7 +230,9 @@ def start(path, *code) -> tuple[subprocess.Popen, int]:
     STARTED.append(proc)
     line = proc.stdout.readline()
     match = re.search(r"127\.0\.0\.1:(\d+)", line)
-    assert match, line + proc.stderr.read()
+    if not match:  # stop it first: its stderr ends only when it does
+        proc.kill()
+        pytest.fail(line + proc.communicate()[1])
     return proc, int(match.group(1))
 
 
@@ -642,3 +644,34 @@ def test_serve_exits_with_1_when_recovery_refuses(tmp_path, capsys):
     (tmp_path / "seg-00000000000000000001.log").write_bytes(bytes(100))  # a segment whose header is damaged
     assert main(["serve", "--dir", str(tmp_path), "--port", "0"]) == 1
     assert "recovery refuses to start" in capsys.readouterr().err
+
+
+def test_serve_takes_a_host_and_max_attempts(tmp_path):
+    """As chaos/Dockerfile runs it: on 0.0.0.0, the first line names that address and a client on 127.0.0.1 is
+    served. With --max-attempts 1 the nack of the first lease makes the job dead (the default makes it retry)."""
+    proc = subprocess.Popen([sys.executable, "-m", "duraq", "serve", "--dir", str(tmp_path), "--host", "0.0.0.0",
+                             "--port", "0", "--max-attempts", "1"], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    STARTED.append(proc)
+    port = int(re.search(r"serving on 0\.0\.0\.0:(\d+),", proc.stdout.readline()).group(1))
+    c = Client(port=port)
+    assert c.enqueue(b"x", key="x") == ("OK", 1)
+    (job_id, attempt, _, _), = c.lease(1, 10_000)[1]
+    assert c.nack(job_id, attempt) == ("OK", "dead")
+    c.close()
+    stop(proc, port)
+
+
+def test_serve_binds_127_0_0_1_by_default(tmp_path):
+    proc = subprocess.Popen([sys.executable, "-m", "duraq", "serve", "--dir", str(tmp_path), "--port", "0"], cwd=ROOT,
+                            stdout=subprocess.PIPE, text=True)
+    STARTED.append(proc)
+    line = proc.stdout.readline()
+    assert line.startswith("duraq: serving on 127.0.0.1:"), line
+    stop(proc, int(re.search(r":(\d+),", line).group(1)))
+
+
+def test_max_attempts_below_1_is_refused(tmp_path):
+    """In a subprocess with a timeout: if the check is broken, serve runs until it is stopped."""
+    r = subprocess.run([sys.executable, "-m", "duraq", "serve", "--dir", str(tmp_path), "--port", "0",
+                        "--max-attempts", "0"], cwd=ROOT, capture_output=True, text=True, timeout=10)
+    assert r.returncode == 2 and "at least 1" in r.stderr and not list(tmp_path.iterdir()), r.stderr

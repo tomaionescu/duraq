@@ -1,6 +1,7 @@
 """Command line.
 
     python -m duraq serve --dir DIR --port PORT   recover DIR and serve on 127.0.0.1:PORT until SIGTERM
+        [--host HOST] [--max-attempts N]          bind HOST instead (a container needs 0.0.0.0); dead after N leases
     python -m duraq inspect DIR                   list the files with their LSN ranges, run recovery on a copy,
                                                   and print the hash of the recovered canonical state
 
@@ -18,6 +19,7 @@ import sys
 import tempfile
 
 from duraq.disk import RealDisk
+from duraq.engine import Config
 from duraq.recovery import owned, recover, snap_name, tmp_name
 from duraq.server import serve
 from duraq.state import DEAD, LEASED, READY, State
@@ -76,15 +78,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m duraq")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("inspect", help="list, verify and hash a data directory without changing it").add_argument("dir")
-    serving = commands.add_parser("serve", help="recover a data directory and serve it on 127.0.0.1")
+    serving = commands.add_parser("serve", help="recover a data directory and serve it")
     serving.add_argument("--dir", required=True)
     serving.add_argument("--port", type=int, required=True, help="0 picks a free port; the first line printed names it")
+    serving.add_argument("--host", default="127.0.0.1", help="IPv4 address to bind; a container needs 0.0.0.0")
+    serving.add_argument("--max-attempts", type=int, default=Config.max_attempts, help="leases before it is dead")
     args = parser.parse_args(argv)
     if args.command == "serve":
+        if args.max_attempts < 1:
+            parser.error("--max-attempts must be at least 1")
         try:
             lock = os.open(os.path.join(args.dir, "LOCK"), os.O_RDWR | os.O_CREAT, 0o644)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one server per directory; held until the process ends
-            serve(RealDisk(args.dir), args.port)
+            serve(RealDisk(args.dir), args.port, Config(max_attempts=args.max_attempts), args.host)
         except BlockingIOError:  # before recovery, which would change the files of the server that holds the lock
             print(f"error: another process serves {args.dir}", file=sys.stderr)
             return 2
