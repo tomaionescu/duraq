@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "duraq"
 version = "0.1.0"
-description = "A single-node durable job queue with its own write-ahead log (milestones M1 to M3: the log, the queue state machine, segments, snapshots and compaction, in process)"
+description = "A single-node durable job queue with its own write-ahead log, a TCP server and a blocking client (milestones M1 to M4)"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Toma Ionescu" }]
@@ -15,3 +15,4 @@ dependencies = []
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+faulthandler_timeout = 120  # a test that hangs prints every thread's stack

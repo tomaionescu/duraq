@@ -8,7 +8,7 @@ import subprocess
 import sys
 from collections import Counter
 
-from checker import check
+from checker import check, lost_enqueues
 from duraq.state import DEAD
 from duraq.wal import SEG_HEADER, decode_batch, decode_header, encode_batch
 from sim import history_hash, run
@@ -32,6 +32,7 @@ def test_sim_seeds(request):
         assert not bad, f"case {case}: seed {seed}: " + "; ".join(bad[:5])
         assert all(job.state == DEAD for job in sim.engine.state.jobs.values()), f"case {case}: seed {seed}: not drained"
         totals.update(sim.counts)
+        totals["jobs_with_lost_reply"] += lost_enqueues(sim.history)  # the enqueue ran, its reply was lost
     print(f"\nSIM: {len(seeds)} seeds, {dict(totals)}")
     assert len(seeds) == 1 or all(totals.values()), f"a fault never happened in {len(seeds)} seeds: {dict(totals)}"
 
@@ -58,10 +59,11 @@ def test_same_seed_same_history_under_another_hash_seed():
                                 capture_output=True, text=True, check=True)
         outputs.append(result.stdout)
     assert outputs[0] == outputs[1]
-    # Pinned, so that DET also fails when every run changes the same way. Same on Python 3.10.4, 3.14.0 and 3.15.2.
-    # Changed on purpose in M3, when the simulation got small segments (DESIGN.md 11.3).
+    # Pinned, so that DET also fails when every run changes the same way. Same on Python 3.10.4, 3.14.8 and 3.15.2.
+    # Changed on purpose in M3 (small segments, DESIGN.md 11.3), in M4 (SIM runs through the protocol, 11.4) and in the
+    # M4 review (the server rotates its connections, crashes are aimed into compactions, 11.4).
     assert [line.split()[0][:16] for line in outputs[0].splitlines()] == [
-        "8b1f4f2cb3f5a393", "3753626dbf6af433", "e5d7f7ed4543b707"]
+        "82f7697fa063c533", "9020c145e9536ee4", "9d904ef11b99701a"]
     assert outputs[0].split()[0] == history_hash(run(3).history)
 
 

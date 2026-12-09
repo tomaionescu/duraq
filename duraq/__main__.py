@@ -1,12 +1,16 @@
 """Command line.
 
-    python -m duraq inspect DIR    list the files with their LSN ranges, run recovery on a copy,
-                                   and print the hash of the recovered canonical state
+    python -m duraq serve --dir DIR --port PORT   recover DIR and serve on 127.0.0.1:PORT until SIGTERM
+    python -m duraq inspect DIR                   list the files with their LSN ranges, run recovery on a copy,
+                                                  and print the hash of the recovered canonical state
 
+serve exits with 0 after SIGTERM or SIGINT, with 1 if recovery refuses to start, with 2 if DIR cannot be read, another
+process serves it, or the port cannot be bound, and with 70 after a disk error while serving. It locks DIR/LOCK.
 inspect never changes DIR. It exits with 1 if recovery would refuse to start, and with 2 if DIR cannot be read.
 """
 
 import argparse
+import fcntl
 import hashlib
 import os
 import shutil
@@ -15,6 +19,7 @@ import tempfile
 
 from duraq.disk import RealDisk
 from duraq.recovery import owned, recover, snap_name, tmp_name
+from duraq.server import serve
 from duraq.state import DEAD, LEASED, READY, State
 from duraq.wal import Corruption, decode_header, scan_segment, seg_name
 
@@ -71,7 +76,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m duraq")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("inspect", help="list, verify and hash a data directory without changing it").add_argument("dir")
+    serving = commands.add_parser("serve", help="recover a data directory and serve it on 127.0.0.1")
+    serving.add_argument("--dir", required=True)
+    serving.add_argument("--port", type=int, required=True, help="0 picks a free port; the first line printed names it")
     args = parser.parse_args(argv)
+    if args.command == "serve":
+        try:
+            lock = os.open(os.path.join(args.dir, "LOCK"), os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one server per directory; held until the process ends
+            serve(RealDisk(args.dir), args.port)
+        except BlockingIOError:  # before recovery, which would change the files of the server that holds the lock
+            print(f"error: another process serves {args.dir}", file=sys.stderr)
+            return 2
+        except Corruption as e:
+            print(f"duraq: recovery refuses to start: {e}", file=sys.stderr)
+            return 1
+        except OSError as e:  # before serving: a disk error while serving ends the process with 70 inside serve
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        return 0
     try:
         return inspect(args.dir)
     except OSError as e:  # a missing or unreadable DIR; 2 keeps exit code 1 for "recovery would refuse"

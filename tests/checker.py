@@ -25,6 +25,16 @@ class Op:
         return self.reply[0] if self.reply else None
 
 
+def lost_enqueues(history: list[tuple]) -> int:
+    """Keys whose enqueue ran but lost its reply: a retry got DUP, and no enqueue of the key got OK."""
+    ops = {e[2]: e for e in history if e[0] == "invoke"}
+    statuses: dict[bytes, set] = {}
+    for e in history:
+        if e[0] == "ok" and ops[e[2]][3] == "enqueue":
+            statuses.setdefault(ops[e[2]][4][1], set()).add(e[3][0])
+    return sum("DUP" in s and "OK" not in s for s in statuses.values())
+
+
 def backoff(cfg, k: int) -> int:
     return min(cfg.backoff_base_ms * 2 ** (k - 1), cfg.backoff_cap_ms)
 
@@ -56,8 +66,9 @@ def check(history: list[tuple], cfg) -> list[str]:
             bad.append(f"H6: job {job_id} leased (attempt {attempt}) after it was seen dead")
     for job_id, items in by_job.items():
         attempts = [item[2] for item in items]
-        if any(a >= b for a, b in zip(attempts, attempts[1:])):
-            bad.append(f"H4: job {job_id} lease attempts {attempts} are not strictly increasing")
+        if len(set(attempts)) < len(attempts) or any(
+                a[2] >= b[2] for a in items for b in items if a[0].end < b[0].start):
+            bad.append(f"H4: job {job_id} lease attempts {attempts} repeat, or one went back")
         if max(attempts) > cfg.max_attempts:
             bad.append(f"H6: job {job_id} leased on attempt {max(attempts)} > max_attempts {cfg.max_attempts}")
     for op in ops.values():

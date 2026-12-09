@@ -1,14 +1,50 @@
 # duraq
 
-duraq is a single-node durable job queue in Python, standard library only, that owns its storage. The storage engine and the queue core are built; the network server is not yet. The design is in [DESIGN.md](DESIGN.md).
+duraq is a single-node durable job queue in Python, standard library only, that owns its storage. The storage engine, the queue core, a TCP server and a blocking client are built. The design is in [DESIGN.md](DESIGN.md).
 
 ## Status
 
-Milestones M1 to M3 are built. M1 is the write-ahead log, its recovery, a simulated disk with a written power-loss model, a test that crashes the log after every disk operation, and a set of planted bugs that the tests must catch. M2 is the queue state machine and its policy, in process: jobs, leases, acks, retries with backoff, dead letters, idempotency keys, a seeded simulation of clients, workers and server crashes, and a history checker. M3 bounds the log: segment roll, snapshots, compaction, recovery from a snapshot and several segments, and `python -m duraq inspect DIR`.
+Milestones M1 to M4 are built. M1 is the write-ahead log, its recovery, a simulated disk with a written power-loss model, a test that crashes the log after every disk operation, and a set of planted bugs that the tests must catch. M2 is the queue state machine and its policy, in process: jobs, leases, acks, retries with backoff, dead letters, idempotency keys, a seeded simulation of clients, workers and server crashes, and a history checker. M3 bounds the log: segment roll, snapshots, compaction, recovery from a snapshot and several segments, and `python -m duraq inspect DIR`. M4 puts it on the network: a wire protocol, a single-threaded server with group commit, a blocking client, a simulated network inside the simulation, and a test that kills the real server with SIGKILL and restarts it.
 
-There is no server, no client and no network yet. The queue runs only inside a Python process, driven by tests and benchmarks. Those are milestones M4 to M6 and are planned only.
+The server listens on 127.0.0.1 only. There is no authentication, no TLS and no replication. The server does not accept connections while it is inside a commit; on macOS the listen queue held 129 connections, so a burst of more connects than that can be reset, and the client's first call on such a connection raises `Unknown` (a retry with the same key is safe). The server also keeps at most its descriptor limit minus 64 connections (for example 192 at a soft limit of 256) and closes the others at once, so the disk always has descriptors left; such a client sees `Unknown` too. M5 (an outside checker) and M6 (replication) are planned only.
 
-Where the code differs from DESIGN.md, DESIGN.md sections 11.1 (M1), 11.2 (M2) and 11.3 (M3) list each change.
+Where the code differs from DESIGN.md, DESIGN.md sections 11.1 (M1), 11.2 (M2), 11.3 (M3) and 11.4 (M4) list each change.
+
+## Quick start
+
+From the repository root, with Python 3.10 or later and nothing to install:
+
+```
+mkdir -p /tmp/duraq-data
+python3 -m duraq serve --dir /tmp/duraq-data --port 7711
+```
+
+It prints `duraq: serving on 127.0.0.1:7711, last LSN 0` and serves until SIGTERM or Ctrl-C. It holds a lock on `DIR/LOCK`, so a second `serve` on the same directory exits with 2 and changes nothing. In another terminal, from the same directory, this script enqueues a job, retries it, leases it and acks it:
+
+```python
+from duraq.client import Client
+
+c = Client(port=7711)
+print(c.enqueue(b"resize photo 17", key="photo-17"))
+print(c.enqueue(b"resize photo 17", key="photo-17"))  # a retry with the same key
+status, jobs = c.lease(1, 30_000)  # take one job for 30 s
+job_id, attempt, deadline, payload = jobs[0]
+print(status, job_id, attempt, payload)
+print(c.ack(job_id, attempt))
+print(c.stats())
+```
+
+On 2026-12-09, after the M4 review, on an empty directory, it printed (Python 3.14.8):
+
+```
+('OK', 1)
+('DUP', 1)
+OK 1 1 b'resize photo 17'
+('OK', None)
+('OK', {'jobs': 0, 'leased': 0, 'bytes': 0})
+```
+
+Every reply is `(status, value)`. The second enqueue is `DUP` with the first job's id: a retry with the same key makes no second job, as long as the key is among the last 65,536 completed keys or its job is still live. A reply is sent only after the records behind it are on disk. If a call gets no reply (5 s by default, or a broken connection), the client closes its connection and raises `duraq.client.Unknown`: the request may or may not have run. `c.call(e.op, *e.args)` retries it; for an enqueue that reuses the key. In a pipeline, `e.replies` holds the replies that did arrive before the missing one. A lease starts before its reply is sent, so a worker has `lease_ms` minus the time the reply took (one commit, and a compaction pause at worst; B5 measured up to 118 ms): choose `lease_ms` well above that. Statuses and fields are in DESIGN.md sections 4.3 and 6.
 
 ## What is built
 
@@ -19,28 +55,34 @@ Where the code differs from DESIGN.md, DESIGN.md sections 11.1 (M1), 11.2 (M2) a
 | `duraq/recovery.py` | `recover(disk, apply, load)`: all ten steps of DESIGN.md 7.1 (newest snapshot, segments it covers removed, gaps refused, torn tail truncated after every check passed, corruption refused). Only exact duraq file names count; any other file in the directory is left alone. `compact`: write a snapshot, then remove what it covers | 110 |
 | `duraq/state.py` | `Job`, `State.apply` for the six record types (a record that contradicts the state raises `Corruption`), the window of 65,536 completed keys, `State.encode` and `State.decode` in the snapshot format (canonical: bytes that `decode` accepts encode back to themselves) | 149 |
 | `duraq/engine.py` | `Engine`: enqueue with idempotency key, lease with a deadline, ack, nack, expiry in `tick(now)`, backoff, dead letters, `dead_list`, `dead_drop`, `stats`, admission limits. `segment_bytes` must be above 24, the segment header. `commit` rolls the segment when it reaches `segment_bytes` (16 MiB) and compacts when the sealed segments reach `max(segment_bytes, 2 × snapshot)`. Every method returns `(reply, gate_lsn)`. `open_engine(disk, cfg)` recovers the directory into a new state | 163 |
-| `duraq/__main__.py` | `python -m duraq inspect DIR`: list each file with its LSN range, run recovery on a copy, print the counts and the SHA-256 of the canonical state. Exits 1 if recovery would refuse to start. `DIR` is not changed | 78 |
+| `duraq/protocol.py` | The wire frame: `u32 total_len, u16 header_len`, a JSON header, raw payload bytes. Lengths are checked from the 6-byte prefix before any byte is buffered. Request and reply encoding for the seven ops | 109 |
+| `duraq/server.py` | `Server.iterate(wall_ms)`: one loop iteration without sockets (clamp the clock, `tick`, take requests one per connection in turn up to the batch limits, starting where the last iteration stopped, one commit, release the replies whose records are durable). `serve()`: the same on real sockets with `selectors`, one thread; per-connection bounds on unread and unsent bytes, counting the replies of the current iteration; a cap on connections; a client that stops reading is dropped after 10 s on the monotonic clock; a client that shuts down its sending side still gets every reply; a disk error ends the process with code 70 | 217 |
+| `duraq/client.py` | `Client`: blocking, one connection, 5 s timeout per socket operation, `pipeline()` for several requests per round trip. No reply: close the connection and raise `Unknown`, which names the call to retry and holds the replies that arrived before it. Any other exception inside a call also closes the connection | 103 |
+| `duraq/__main__.py` | `python -m duraq serve --dir DIR --port PORT`, with a lock on `DIR/LOCK`. `python -m duraq inspect DIR`: list each file with its LSN range, run recovery on a copy, print the counts and the SHA-256 of the canonical state. Exits 1 if recovery would refuse to start. `DIR` is not changed | 106 |
 | `tests/simdisk.py` | `SimDisk` and the crash model | 193 |
 | `tests/crashenum.py` | `enumerate_crashes` and the standard workload | 77 |
-| `tests/zoo.py` | The planted bugs and their runner | 129 |
-| `tests/sim.py` | The seeded simulation: scheduler, simulated clock, actors, server crashes, small segments, a count of each fault | 287 |
-| `tests/checker.py` | The history checker, rules H1 to H9 | 148 |
+| `tests/zoo.py` | The planted bugs and their runner | 171 |
+| `tests/sim.py` | The seeded simulation: scheduler, simulated clock, actors, a simulated network, the real server loop, server crashes, small segments, a count of each fault | 396 |
+| `tests/checker.py` | The history checker, rules H1 to H9, and a count of enqueues that ran but lost their reply | 159 |
+| `tests/kill.py` | KILL: the real server on the real disk, killed with SIGKILL and restarted, then the checker | 187 |
+
+`tools/line_budget.py` counts these lines in CI and fails at 2,500 or more. After the M4 review (2026-12-09) `python tools/line_budget.py` printed `source 1234 (budget about 1,700), harness 1183 (budget about 800), together 2417 (limit: under 2,500)`.
 
 The engine reads no clock: time is an argument. `state.py`, `engine.py`, `wal.py` and `recovery.py` import only `struct`, `zlib`, `heapq`, `collections`, `dataclasses`, `typing` and each other. They build no sets and call no `id()`, `hash()`, `open()`, `__import__()`, `eval()` or `exec()`. A test checks this with an allowlist of imports.
 
-A reply must not be sent before the records it was computed from are durable. Each engine method returns the LSN of the last record written so far, and the caller holds the reply until `wal.durable_lsn` reaches it. This covers every reply, including `lease`, `DUP`, `STALE` and `BUSY`. So far the callers are the tests; the server that does the same is M4.
+A reply must not be sent before the records it was computed from are durable. Each engine method returns the LSN of the last record written so far, and the caller holds the reply until `wal.durable_lsn` reaches it. This covers every reply, including `lease`, `DUP`, `STALE` and `BUSY`. The server does this in each loop iteration: it runs the requests that arrived, commits once (one write, one sync), then sends the replies. Whatever arrives during one sync forms the next batch.
 
 ## Guarantees that hold now
 
-Each holds in process, with the engine driven by the tests, under the simulated disk model below. Durability is not tested against real power loss.
+Each holds under the simulated disk model below, with the engine driven by the tests or, in SIM, by the real server loop through the wire protocol and a simulated network. KILL adds the real server on the real disk, killed with SIGKILL; that is a process crash only, which keeps the page cache. Durability is not tested against real power loss.
 
 | # | Guarantee (DESIGN.md section 3) | Shown by |
 |---|---|---|
-| G1, G2 | A job whose enqueue was answered survives every crash; an acked job is never leased again | CE over a queue workload; SIM with H1 and H3 |
+| G1, G2 | A job whose enqueue was answered survives every crash; an acked job is never leased again | CE over a queue workload; SIM with H1 and H3; KILL with H1 to H9 (process crash only) |
 | G3, G4 | Prefix recovery; corruption is reported, with the limits listed below. Covers the snapshot and sealed segments | CE, FLIP, CODEC, `State.decode` tests |
 | G5 | Replaying the log gives the live canonical bytes, and the snapshot plus the records after it gives the same bytes as a full replay | PROP; CE over roll and compaction; SIM at every restart |
 | G6 | A crash at any disk operation of recovery, roll or compaction, then recovery, keeps G1 to G5 | CE over the log (with crashes inside recovery) and over roll and compaction (also inside recovery) |
-| G7 to G11 | One lease at a time, fencing by attempt number, at-least-once, bounded attempts and backoff, idempotent enqueue, also across compaction | SIM with H2 and H4 to H9 and small segments; PROP; unit tests |
+| G7 to G11 | One lease at a time, fencing by attempt number, at-least-once, bounded attempts and backoff, idempotent enqueue, also across compaction and over a network that delays, cuts and reorders frames between connections | SIM with H2 and H4 to H9 and small segments; KILL; PROP; unit tests |
 | G12 | Admission: over a limit `enqueue` returns `BUSY` and writes nothing; the limits hold after every command; a full queue still drains | PROP; SIM "full queue drains" (`max_jobs` 2, 100 seeds) |
 | G13 | The same seed gives a byte-identical history under a different `PYTHONHASHSEED` | DET |
 
@@ -76,7 +118,7 @@ Known limits of recovery (DESIGN.md 7.1):
 
 ## Tests
 
-All tests run with `uv run --with pytest --with hypothesis pytest -q`. On 2026-12-08 the suite printed `187 passed` on Python 3.10.4 (53.6 s) and 3.14.0 (28.4 s) with `PYTHONHASHSEED=987654`, on a busy macOS machine; CI runs it on Ubuntu and macOS with Python 3.10, 3.14 and 3.15. That includes the zoo. The 120 tests of M1 and M2 are unchanged, except that the pinned DET hashes changed on purpose (DESIGN.md 11.3 item 17) and the pinned crash-state count of the standard CE workload changed with a recovery fix (11.3 item 24).
+All tests run with `uv run --with pytest --with hypothesis pytest -q`. On 2026-12-09 the suite printed `303 passed` on Python 3.10.4 and on Python 3.14.8 (`uv run --no-project --python 3.10 --with pytest --with hypothesis pytest -q`, and the same with 3.14). On a quiet machine it takes about 2 minutes; on the development machine under heavy load (load average 40 to 200) it took between 118 s and 381 s. M4 itself added 74 tests, its review 36 and the independent check after it 6; none was removed or weakened (DESIGN.md 11.4 item 31). A test that runs more than 120 s makes pytest print every thread's stack (`faulthandler_timeout`), so a hang shows where it is. The largest parts: the KILL round (24 to 26 s, mostly kills, restarts and the drain) and the zoo, which starts one pytest process per planted bug and per named test. CI runs the suite on Ubuntu and macOS with Python 3.10, 3.14 and 3.15. The server, client and KILL tests start processes and bind ports on 127.0.0.1. The 187 tests from before M4 are unchanged, except that the pinned DET hashes changed on purpose again (DESIGN.md 11.4 item 13), Z9 now names the CE queue test (11.4 item 16), and rule H4 of the checker was restated for a network (11.4 item 15); its hand-written bad history still fails. Before M4: the 120 tests of M1 and M2 were unchanged in M3, except that the pinned DET hashes changed on purpose (DESIGN.md 11.3 item 17) and the pinned crash-state count of the standard CE workload changed with a recovery fix (11.3 item 24).
 
 | Kind | File | What it checks |
 |---|---|---|
@@ -98,9 +140,12 @@ All tests run with `uv run --with pytest --with hypothesis pytest -q`. On 2026-1
 | MODEL | `tests/test_model.py` | A plain reference model of the queue (a dict of jobs) that shares no code with the simulation or the checker. 300 seeds of 150 random commands, with a clock that also jumps back, commits and crashes through `SimDisk.crash_random`, the key window set to 3, and segments of 100 bytes, 300 bytes or 16 MiB, so that it rolls, compacts and restarts from snapshots. Every reply, gate and the job table must equal the engine's. `python tests/test_model.py FIRST COUNT` runs more seeds |
 | RANDOM CRASH | `tests/test_random_crash.py` | A second plain model of the queue, sharing no code with the simulation, the checker, the enumerator or `test_model.py`. 400 seeds of 120 random commands, with segments of 30 to 250 bytes and compactions by hand at random commit boundaries. A crash is armed at a random later disk operation, so it lands inside a commit, a roll, a compaction or a recovery. After each recovery: every reply that was released is in the log, the state equals the model after some prefix of the commands, and a second recovery gives the same state. Every reply and gate must equal the model's. `PYTHONPATH=. uv run --no-project --python 3.10 python tests/test_random_crash.py 0 50000` printed `0 failed` for seeds 0 to 49,999 (248,987 crashes, 5,370 inside recovery, 76,840 inside a compaction, 310,176 rolls, 282,119 compactions), the same on Python 3.10.4 and 3.14.0 |
 | HC | `tests/test_checker.py` | A correct history passes; at least one hand-written bad history per rule H1 to H9 fails with that rule |
-| SIM | `tests/test_sim.py` | 200 seeds through the simulation and the checker, with segments of 150, 400 or 1,500 bytes. Every run ends drained. At every restart, snapshot plus suffix equals a full replay of what was committed. Each fault below is counted where it is injected, including crashes inside a compaction, and every count must be above zero over the 200 seeds. A disk outside the model that loses the last committed record must fail the restart check. `pytest --seed N tests/test_sim.py::test_sim_seeds` repeats one seed |
+| SIM | `tests/test_sim.py` | 200 seeds through the simulation and the checker, with the real server loop, the wire protocol, a simulated network, and segments of 150, 400 or 1,500 bytes. Every run ends drained. At every restart, snapshot plus suffix equals a full replay of what was committed. Each fault below is counted where it is injected, including crashes inside a compaction, and every count must be above zero over the 200 seeds. A disk outside the model that loses the last committed record must fail the restart check. `pytest --seed N tests/test_sim.py::test_sim_seeds` repeats one seed |
 | SIM full | `tests/test_sim.py` | 100 seeds with `max_jobs` 2 and `max_bytes` 20. Each seed must get `BUSY` at least once, drain, and break no rule |
 | DET | `tests/test_sim.py` | Seeds 3, 11 and 42 in two subprocesses with `PYTHONHASHSEED` 0 and 987654 give the same history hashes, and the hashes are pinned. The import allowlist of DESIGN.md 11.2 item 24 |
+| PROTOCOL | `tests/test_protocol.py` | Request and reply round trips (hypothesis); every cut of a frame waits for more bytes; every changed byte and arbitrary bytes give only `FrameError`, a frame that waits, or `ValueError`; hostile lengths are refused from the 6-byte prefix; bad headers (not an object, an id that is `true`, `-1`, `1.0`, `"7"` or above 2^63, 60,000 nested brackets) and bad arguments; lists cut at 256 jobs; `lease_ms` relative to the server's clock |
+| SERVER | `tests/test_server.py` | Without sockets: a pipeline shares one commit and replies in order; no reply leaves when the commit fails; a partial frame waits; a bad frame gets `BAD_REQUEST` and closes; bad arguments keep the connection; batch limits by records and bytes, with connections served in turn; no request runs for a connection with more than 1 MiB unsent; the clock clamp; one accept event takes every waiting connection. With the real server in a subprocess on port 0: a client round trip and a clean restart; a server stopped with SIGSTOP gives `Unknown` after the timeout, and the retry with the same key gets `DUP` and the same job; a refused connection is `OSError`, not `Unknown`; a cut frame harms no one; a client that stops reading stalls no one and is dropped; a disk error ends the process with 70 and no reply; a missing directory or a taken port exits with 2; SIGTERM exits 0 and frees the port |
+| KILL | `tests/test_kill.py`, `tests/kill.py` | One round of 20 SIGKILLs of the real server at random moments, with real clients; restart on the same port; drain; the checker on the whole history. Process crash only |
 | ZOO | `tests/test_zoo.py` | Each planted bug makes its named test fail, and each named test passes on an unchanged copy |
 
 The standard CE workload is 20 commits of 1 to 5 records, sizes 0 to 700 bytes, seed 1. Measured with `uv run --with pytest --with hypothesis pytest -q -s tests/test_crash_wal.py::test_ce_standard_workload`, after the M3 review (it was 2,431 inside recovery before recovery step 5 synced its unlink):
@@ -121,64 +166,93 @@ The test requires exactly these numbers too. The workload rolls four times and c
 
 `tests/sim.py` runs one `random.Random(seed)`, an event heap ordered by `(time, seq)`, and a simulated clock. Each seed draws its settings: `max_attempts` 1 to 4, backoff base 10, 50 or 200 ms (cap 1 s), `max_jobs` 5 or 1,000, `max_leased` 2 or 1,000, `segment_bytes` 150, 400 or 1,500, 1 to 3 producers of 5 to 30 jobs each, 1 to 4 workers. The small segments make every seed roll, and most compact.
 
-- The server runs a request when it arrives, at `now = max(wall clock, last now)`, and holds the reply. Every 1 to 5 ms it runs one step: `tick(now)`, `commit`, send the replies whose gate is durable.
+- The server is `duraq.server.Server`, the same code as the real server. Every 1 to 5 ms it runs one `iterate`: clamp the clock (`now = max(wall clock, last now)`), `tick(now)`, run the complete requests in the connections' buffers up to the batch limits, `commit`, release the replies whose gate is durable. Each seed draws the batch limits: 1, 3 or 4,096 records, and 100 bytes or 1 MiB.
+- Each actor has its own connection, and requests and replies travel as frames of `duraq.protocol`. The network keeps each connection in order, as TCP does, and delays each frame by 0 to 5 ms, or 3% of frames by 50 to 2,000 ms, so frames on different connections overtake each other. 2% of requests and 2% of replies are cut, also in the middle of a frame, and the connection closes. A client with no reply after 1,000 ms closes its connection and records an unknown outcome; requests still on the way arrive and run anyway. Like TCP, the network never duplicates a frame and never reorders frames within one connection; duplicates come only from client retries and the actors' duplicate sends.
 - Producers retry with the same key until `OK` or `DUP`, and send a duplicate request 5% of the time. Each key has a payload of its own.
 - Workers lease 1 to 3 jobs with `lease_ms` 100, 300 or 1,000. Per job they ack, nack (10%), or pause past the lease and then ack (10%). A worker crashes and loses its jobs 5% of the time. An ack or nack without a definite reply is retried.
 - An operator lists dead jobs and drops about half of them, so that dead jobs cannot fill `max_jobs` for good.
-- Faults: a server crash at 2% of the steps, 0, 1, 2 or 3 to 12 disk operations into the step, so before, inside or after the commit, or inside a roll or a compaction; the disk then becomes one state from `SimDisk.crash_random`, and every held reply is lost. 30% of restarts set a crash point inside recovery. Recovery writes only when it repairs something, so in 200 seeds it crashed inside recovery 12 times; CE enumerates these crashes.
-- At every restart: recovery must end at or after the last commit that returned and include no record that was never written, and the recovered state must equal a full replay of the records committed so far (G5). 3% of replies are lost on the way. The wall clock jumps by up to 2 s either way every 0.1 to 2 s. `last now` is not kept across a restart.
-- After 1 to 5 s of simulated time the faults stop. The run ends when every job is acked, dropped or dead and every client has its answer. A last `dead_list` is the end state for H1.
+- Faults: a server crash at 2% of the steps, 0, 1, 2 or 3 to 12 disk operations into the step, so before, inside or after the commit, or inside a roll or a compaction; if the step's commit will roll and compact, the crash is put 6 to 12 operations in, inside the compaction (DESIGN.md 11.4 item 30); the disk then becomes one state from `SimDisk.crash_random`, and every held reply is lost. 30% of restarts set a crash point inside recovery. Recovery writes only when it repairs something, so in 200 seeds it crashed inside recovery 3 times; CE enumerates these crashes.
+- At every restart: recovery must end at or after the last commit that returned and include no record that was never written, and the recovered state must equal a full replay of the records committed so far (G5). A server crash closes every connection. The wall clock jumps by up to 2 s either way every 0.1 to 2 s, but not while a nack is on its way (DESIGN.md 11.4 item 14). `last now` is not kept across a restart.
+- After 1 to 5 s of simulated time the faults stop. The run ends when every job is acked, dropped or dead, every client has its answer, and the server holds no connection whose client end is closed (a leaked connection never drains). A last `dead_list` is the end state for H1.
 
 The checker reads only the client-side history: invoke, reply, refused, lost, and crash markers, with wall-clock times. Rules on time use the server's own times from lease replies (grant time = deadline − `lease_ms`), and the invoke time of a nack, which the server read no earlier. H1 is checked in its drained form. H7 also checks that a leased job with the payload of a key is that key's job, so a retry after a lost reply that made a second job is seen. Since backoff is never zero, H9 never fails without H8 failing too.
 
-Two things the rules cannot see. No rule sees whether the server clamps its clock (`now = max(wall, last now)`): with the clamp removed, SIM still passes, because H8 uses the nack invoke time, which bounds the server time anyway. And a late ack that wins before the expiry is processed (DESIGN.md D10) is shown by the unit test `test_expiry_retries_after_backoff_and_late_ack_wins_before_expiry`. SIM does not aim at that window: it steps every 1 to 5 ms, and paused workers ack 1 to 1,000 ms after the deadline.
+Two things the rules cannot see. No rule sees whether the server clamps its clock (`now = max(wall, last now)`): with the clamp removed, SIM still passes, because H8 uses the nack invoke time, which bounds the server time anyway. Since M4 the unit test `test_clock_is_clamped_and_lease_ms_is_relative` sees it (Z29). And a late ack that wins before the expiry is processed (DESIGN.md D10) is shown by the unit test `test_expiry_retries_after_backoff_and_late_ack_wins_before_expiry`. SIM does not aim at that window: it steps every 1 to 5 ms, and paused workers ack 1 to 1,000 ms after the deadline.
 
-`uv run --with pytest --with hypothesis pytest -q -s tests/test_sim.py::test_sim_seeds` printed:
+`uv run --with pytest --with hypothesis pytest -q -s tests/test_sim.py::test_sim_seeds` printed, after the M4 review (Python 3.14.8):
 
-`SIM: 200 seeds, {'events': 420946, 'crashes': 2957, 'crashes_unsynced': 119, 'jobs': 6973, 'ops': 64309, 'sim_ms': 998555, 'lost': 946, 'pauses': 401, 'nacks': 758, 'worker_crashes': 157, 'dup_enqueues': 281, 'dup_finishes': 185, 'jumps_back': 242, 'recovery_crashes': 12, 'recovery_repairs': 47, 'busy': 5136, 'rolls': 3121, 'compactions': 904, 'maintenance_crashes': 12, 'compaction_crashes': 2, 'snapshot_restarts': 2494}`
+`SIM: 200 seeds, {'events': 555227, 'crashes': 2976, 'crashes_unsynced': 108, 'jobs': 6955, 'ops': 58638, 'sim_ms': 1045131, 'lost': 3906, 'pauses': 369, 'nacks': 798, 'worker_crashes': 144, 'dup_enqueues': 261, 'dup_finishes': 171, 'jumps_back': 243, 'recovery_crashes': 3, 'recovery_repairs': 48, 'busy': 4458, 'rolls': 3290, 'compactions': 955, 'maintenance_crashes': 24, 'compaction_crashes': 13, 'snapshot_restarts': 2441, 'timeouts': 23, 'late_requests': 13, 'cut_requests': 501, 'cut_replies': 507, 'partial_requests': 462, 'partial_replies': 481, 'reordered': 1853, 'jumps_deferred': 699, 'batch_limited': 15693, 'jobs_with_lost_reply': 375}`
 
-That is 200 seeds, 420,946 events, 2,957 server crashes, 6,973 jobs, 64,309 client operations and 999 s of simulated time, with no rule broken and every run drained. Only 119 of the crashes hit a server with records not yet synced: steps run every 1 to 5 ms and most have nothing pending. The other counts are the faults and what they reached: 946 lost replies, 401 workers paused past their lease, 758 nacks, 157 worker crashes, 281 duplicate enqueues, 185 duplicate acks or nacks, 242 backward clock jumps, 12 crashes inside recovery, 47 recoveries that repaired something, 5,136 `BUSY` replies, 3,121 rolls, 904 compactions, 12 crashes inside a roll or a compaction after the batch was synced (10 inside a roll and 2 inside a compaction), and 2,494 restarts from a snapshot. Crashes inside a compaction are rare here: CE covers them at every disk operation, SIM only twice.
+That is 200 seeds, 555,227 events, 2,976 server crashes, 6,955 jobs, 58,638 client operations and 1,045 s of simulated time, with no rule broken and every run drained. Only 108 of the crashes hit a server with records not yet synced: steps run every 1 to 5 ms and most have nothing pending. The other counts are the faults and what they reached: 3,906 requests with an unknown outcome (lost with a crash, a cut or a timeout), 369 workers paused past their lease, 798 nacks, 144 worker crashes, 261 duplicate enqueues, 171 duplicate acks or nacks, 243 backward clock jumps, 3 crashes inside recovery, 48 recoveries that repaired something, 4,458 `BUSY` replies, 3,290 rolls, 955 compactions, 24 crashes inside a roll or a compaction after the batch was synced (13 inside a compaction; 3 before the review aimed crashes there), and 2,441 restarts from a snapshot. The network: 23 client timeouts, 13 requests that arrived after their client gave up and ran anyway, 501 cut requests, 507 cut replies, 462 requests and 481 replies cut in the middle of a frame, 1,853 requests that arrived after a later one, 699 clock jumps deferred while a nack was on its way, and 15,693 iterations stopped at a batch limit. 375 jobs were made by an enqueue whose reply was lost, and found again by a retry with the same key (`DUP`). The test fails if any of these counts is zero.
 
-`uv run --with pytest --with hypothesis pytest -q -s tests/test_sim.py::test_full_queue_drains` (100 seeds, `max_jobs` 2, `max_bytes` 20) printed 413,457 events, 1,503 server crashes, 3,515 jobs, 11,592 `BUSY` replies, 1,894 rolls and 726 compactions. Every seed got `BUSY`, drained and broke no rule. This mode never crashed inside a compaction (`'compaction_crashes': 0`).
+`uv run --with pytest --with hypothesis pytest -q -s tests/test_sim.py::test_full_queue_drains` (100 seeds, `max_jobs` 2, `max_bytes` 20) printed 602,304 events, 1,415 server crashes, 3,645 jobs, 11,329 `BUSY` replies, 2,062 rolls, 773 compactions and 6 crashes inside a compaction. Every seed got `BUSY`, drained and broke no rule.
 
-Before M3, `uv run python bench/sim_bench.py --runs 1 --seeds 10000` ran seeds 0 to 9,999 of the M2 simulation, with the checker, in 23.8 s: 20,669,135 events, 151,664 server crashes (7,970 with unsynced records), 350,440 jobs, no rule broken. It was not rerun for M3. The histories of seeds 3, 11 and 42 have the same hashes on Python 3.10.4, 3.14.0 and 3.15.2 (`PYTHONPATH=. uv run --python 3.10 python tests/sim.py 3 11 42`), and DET pins them.
+Seeds 0 to 3,999 also passed after the M4 review, each checked by the checker, with a one-off loop over `sim.run` and `checker.check` in blocks of 200 (a script outside the project, Python 3.14.8): 11,236,671 events, 60,440 server crashes (2,126 with unsynced records), 139,465 jobs, 580 client timeouts, 11,108 cut requests, 9,828 cut replies, 40,512 reordered requests, no rule broken. Every count was above zero in each of the 20 blocks; crashes inside a compaction were 7 to 19 per block.
 
-CI is configured in `.github/workflows/ci.yml` (Ubuntu and macOS, Python 3.10, 3.14 and 3.15). Its first run, on 2026-12-08, passed on all six jobs. That was before M3; CI has not run on the M3 code. On Linux, `RealDisk` uses `os.fsync` and the Z0 entry is skipped.
+Before M3, `uv run python bench/sim_bench.py --runs 1 --seeds 10000` ran seeds 0 to 9,999 of the M2 simulation, with the checker, in 23.8 s: 20,669,135 events, 151,664 server crashes (7,970 with unsynced records), 350,440 jobs, no rule broken. It was not rerun for M3 or M4. After the M4 review the histories of seeds 3, 11 and 42 have the same hashes on Python 3.10.4, 3.14.8 and 3.15.2 (`PYTHONPATH=. python tests/sim.py 3 11 42`), and DET pins them. The hashes of seeds 3 and 42 changed in the review, on purpose: the server now rotates its connections, and crashes are aimed into compactions (DESIGN.md 11.4 items 25 and 30).
+
+### KILL: the real server, killed with SIGKILL
+
+`tests/kill.py` starts the server in a subprocess on the real disk, with 4 KiB segments so that it rolls and compacts. Two producers, three workers and an operator run in threads with the real client and record every call. The workers ack, nack 10% of their jobs, and pause past the lease for 5%. Every 0.05 to 0.5 s the server gets SIGKILL and is restarted on the same port. After the last kill the queue drains, and the checker judges the whole history with rules H1 to H9. **Process crash only**: a killed process keeps the page cache, so this cannot find a missing sync (with Z1 planted it still passes, above). What it does test is recovery, restart and the client's unknown outcomes on real files and sockets.
+
+`PYTHONPATH=.:tests python3 tests/kill.py 50 20` (Python 3.14.8, 2026-12-09, after the M4 review, load average 49 when it started and 170 when it ended) printed, as its last line:
+
+`KILL (process crash only): 50 rounds, 0 failed, {'ok': 111587, 'unknown': 4128, 'error': 13066, 'pauses': 2303, 'kills': 1000, 'jobs': 34671, 'dead': 20, 'lost_replies': 698, 'stale_acks': 3730}, 1191 s`
+
+That is 1,000 kills in 50 fresh directories, 34,671 jobs, 111,587 replies, 4,128 calls whose outcome was unknown because a kill cut them, and 13,066 calls refused while the server was down (nothing was sent). 698 enqueues ran but lost their reply to a kill, and their retry found the job (`DUP`); 3,730 acks were answered `STALE` because the lease had ended. Every round drained and broke no rule. The full output is in `bench/results/kill-2026-12-09.txt`. KILL never kills during recovery: a restart waits for the server's first line, which comes after recovery; SIM and CE crash inside recovery. The suite runs one round of 20 kills (`tests/test_kill.py`) and requires lost replies, `STALE` acks, more than 50 jobs and a snapshot file, so a loop that sends SIGTERM, never pauses or never compacts fails it.
+
+CI is configured in `.github/workflows/ci.yml` (Ubuntu and macOS, Python 3.10, 3.14 and 3.15). Its first run, on 2026-12-08, passed on all six jobs. That was before M3; CI has not run on the M3 or M4 code. CI also runs `tools/line_budget.py`. On Linux, `RealDisk` uses `os.fsync` and the Z0 entry is skipped.
 
 ## Bug zoo
 
-Each entry is an exact text replacement applied to a copy of the source (DESIGN.md D18). The named test must fail, and its output must contain the expected failure text, so an unrelated error does not count as a catch. Measured with `uv run --with pytest --with hypothesis python tests/zoo.py` (Python 3.10.4), after the M3 review, on a busy machine (load average about 7):
+Each entry is an exact text replacement applied to a copy of the source (DESIGN.md D18). The named test must fail, and its output must contain the expected failure text, so an unrelated error does not count as a catch. Measured with `uv run --with pytest --with hypothesis python tests/zoo.py` (Python 3.10.4), after the M4 review, on 2026-12-09, at load average 44 when it started:
 
 | # | Planted bug | Test | Caught | Case that failed | Seconds |
 |---|---|---|---|---|---|
-| Z1 | commit returns without calling sync | `test_ce_standard_workload` | yes | 20 | 0.9 |
-| Z2 | the batch CRC is not checked on recovery | `test_ce_standard_workload` | yes | 34 | 0.7 |
-| Z3 | a torn tail is not truncated before new appends | `test_ce_standard_workload` | yes | 21 | 0.8 |
+| Z1 | commit returns without calling sync | `test_ce_standard_workload` | yes | 20 | 1.5 |
+| Z2 | the batch CRC is not checked on recovery | `test_ce_standard_workload` | yes | 34 | 1.0 |
+| Z3 | a torn tail is not truncated before new appends | `test_ce_standard_workload` | yes | 21 | 0.9 |
 | Z4 | recovery truncates at any bad batch (no later-batch check) | `test_flip_every_bit` | yes | 193 | 0.7 |
-| Z5 | no sync_dir after creating the segment | `test_ce_standard_workload` | yes | 45 | 0.7 |
-| Z6 | a sync error is caught and the sync retried | `test_fault_every_sync` | yes | 2 | 0.6 |
-| Z7 | ack and nack ignore the attempt number | `test_sim_seeds` | yes | 2 | 0.7 |
-| Z8 | a reply is released one batch early (gate off by one) | `test_ce_queue_workload` | yes | 19 | 0.6 |
-| Z9 | the lease reply is not gated on the sync | `test_sim_seeds` | yes | 7 | 0.7 |
-| Z10 | the dead-letter threshold is off by one | `test_sim_seeds` | yes | 2 | 0.6 |
-| Z11 | backoff ignored (ready_at = now) | `test_sim_seeds` | yes | 1 | 0.6 |
-| Z12 | an expired lease is released in memory without a RETRY record | `TestEngineMachine` | yes | - | 0.8 |
-| Z13 | expiry fires before the deadline | `test_sim_seeds` | yes | 1 | 0.6 |
-| Z14 | snapshot renamed before it is synced | `test_ce_compaction_workload` | yes | 129 | 0.7 |
-| Z15 | segments unlinked before the snapshot rename is durable | `test_ce_compaction_workload` | yes | 113 | 0.7 |
-| Z16 | idempotency keys missing from the snapshot | `test_sim_seeds` | yes | 7 | 0.6 |
-| Z17 | replay applies the record at the snapshot LSN again | `test_ce_compaction_workload` | yes | 167 | 0.7 |
-| Z18 | no sync_dir after a roll | `test_ce_compaction_workload` | yes | 304 | 0.7 |
-| Z19 | admission is checked after apply | `test_bad_request_and_busy_write_nothing` | yes | - | 0.7 |
-| Z0 | RealDisk.sync uses plain fsync | `test_sync_call` | yes | - | 0.6 |
+| Z5 | no sync_dir after creating the segment | `test_ce_standard_workload` | yes | 45 | 1.3 |
+| Z6 | a sync error is caught and the sync retried | `test_fault_every_sync` | yes | 2 | 0.9 |
+| Z7 | ack and nack ignore the attempt number | `test_sim_seeds` | yes | 1 | 0.9 |
+| Z8 | a reply is released one batch early (gate off by one) | `test_ce_queue_workload` | yes | 19 | 0.8 |
+| Z9 | the lease reply is not gated on the sync | `test_ce_queue_workload` | yes | 41 | 0.9 |
+| Z10 | the dead-letter threshold is off by one | `test_sim_seeds` | yes | 2 | 1.0 |
+| Z11 | backoff ignored (ready_at = now) | `test_sim_seeds` | yes | 1 | 0.9 |
+| Z12 | an expired lease is released in memory without a RETRY record | `TestEngineMachine` | yes | - | 1.0 |
+| Z13 | expiry fires before the deadline | `test_sim_seeds` | yes | 1 | 1.0 |
+| Z14 | snapshot renamed before it is synced | `test_ce_compaction_workload` | yes | 129 | 2.6 |
+| Z15 | segments unlinked before the snapshot rename is durable | `test_ce_compaction_workload` | yes | 113 | 0.9 |
+| Z16 | idempotency keys missing from the snapshot | `test_sim_seeds` | yes | 1 | 0.8 |
+| Z17 | replay applies the record at the snapshot LSN again | `test_ce_compaction_workload` | yes | 167 | 1.8 |
+| Z18 | no sync_dir after a roll | `test_ce_compaction_workload` | yes | 304 | 1.2 |
+| Z19 | admission is checked after apply | `test_bad_request_and_busy_write_nothing` | yes | - | 1.0 |
+| Z23 | the server drops the idempotency key | `test_sim_seeds` | yes | 1 | 1.4 |
+| Z24 | a bad frame does not close the connection | `test_a_bad_frame_gets_bad_request_and_closes` | yes | - | 0.9 |
+| Z25 | a frame's length is not bounded before its bytes are buffered | `test_hostile_lengths_are_refused_from_the_prefix_alone` | yes | - | 0.7 |
+| Z26 | the client keeps its connection after a timeout | `test_timeout_gives_unknown_then_a_retry_with_the_same_key_finds_the_job` | yes | - | 5.9 |
+| Z27 | a client that stops reading is never dropped | `test_a_client_that_stops_reading_stalls_no_one_and_is_dropped` | yes | - | 9.7 |
+| Z28 | one connection's pipeline runs before the next connection gets a turn | `test_batch_limit_leaves_the_rest_in_the_buffer_and_serves_connections_in_turn` | yes | - | 1.6 |
+| Z29 | the server does not clamp its clock | `test_clock_is_clamped_and_lease_ms_is_relative` | yes | - | 1.0 |
+| Z30 | a request without an id crashes the server | `test_bad_arguments_get_bad_request_and_the_connection_stays` | yes | - | 2.5 |
+| Z31 | one accept per event, so a full listen queue resets connections | `test_one_accept_event_takes_every_waiting_connection` | yes | - | 2.6 |
+| Z32 | an op that is a JSON list or object crashes the server | `test_any_json_value_in_any_field_gets_a_reply` | yes | - | 1.2 |
+| Z33 | each iteration starts at the first connection, so a full batch starves the last ones | `test_a_full_batch_does_not_starve_the_connections_after_it` | yes | - | 1.0 |
+| Z34 | a reply is sent before the sync of its records | `test_a_reply_waits_for_the_sync_of_its_records` | yes | - | 0.9 |
+| Z0 | RealDisk.sync uses plain fsync | `test_sync_call` | yes | - | 0.8 |
 
 "Case that failed" counts the cases checked up to and including the first failure: crash states of the outer enumeration for CE, bit flips for FLIP, syncs for FAULT, seeds for SIM. PROP is a hypothesis test and has no case number. "Seconds" is the wall time of one run: copy, plant, run pytest in a subprocess.
 
-What made each test fail: Z1 and Z5 broke I1 (a committed record was missing). Z2 broke I2 (a cut batch with zeros was accepted as a record). Z3 made the restart after continuing raise `Corruption` (I4, I5). Z4 truncated where `Corruption` was expected. Z6 kept going after a failed sync. Z7 broke H5 (an OK ack for an attempt older than one already leased). Z8 sent a reply whose record was lost in a crash (G1/G2 in CE). Z9 broke H4 (an attempt number handed out twice across a crash). Z10 broke H6 (an attempt above `max_attempts`). Z11 broke H8 (a lease granted before the backoff ended). Z12 made the replayed bytes differ from the live bytes in PROP. Z13 broke H9 (a redelivery before the deadline with no nack). Z14 left a torn snapshot under its final name, and recovery refused it ("bad snapshot header"). Z15 lost the snapshot's rename while the unlinks of the old segments survived, and recovery refused the gap; it shows only with subsets of the directory operations. Z16 broke H7 (a key forgotten after a restart from a snapshot, so a retried enqueue made a second job). Z17 applied the record at the snapshot's LSN twice, and `apply` raised `Corruption` ("is not in state"). Z18 lost the new segment's name while a later segment survived, and recovery refused the gap. Z19 made the unit test `test_bad_request_and_busy_write_nothing` fail (`assert ('BUSY', None) == ('OK', 1)`): the refused enqueue had written a job. Z14, Z15 and Z18 are failures of G6: no record was lost, but the server would not start.
+What made each test fail: Z1 and Z5 broke I1 (a committed record was missing). Z2 broke I2 (a cut batch with zeros was accepted as a record). Z3 made the restart after continuing raise `Corruption` (I4, I5). Z4 truncated where `Corruption` was expected. Z6 kept going after a failed sync. Z7 broke H5 (an OK ack for an attempt older than one already leased). Z8 sent a reply whose record was lost in a crash (G1/G2 in CE). Z9 sent a lease reply whose record was lost in a crash (G1/G2 in CE; before M4 SIM caught it through H4). Z10 broke H6 (an attempt above `max_attempts`). Z11 broke H8 (a lease granted before the backoff ended). Z12 made the replayed bytes differ from the live bytes in PROP. Z13 broke H9 (a redelivery before the deadline with no nack). Z14 left a torn snapshot under its final name, and recovery refused it ("bad snapshot header"). Z15 lost the snapshot's rename while the unlinks of the old segments survived, and recovery refused the gap; it shows only with subsets of the directory operations. Z16 broke H7 (a key forgotten after a restart from a snapshot, so a retried enqueue made a second job). Z17 applied the record at the snapshot's LSN twice, and `apply` raised `Corruption` ("is not in state"). Z18 lost the new segment's name while a later segment survived, and recovery refused the gap. Z19 made the unit test `test_bad_request_and_busy_write_nothing` fail (`assert ('BUSY', None) == ('OK', 1)`): the refused enqueue had written a job. Z14, Z15 and Z18 are failures of G6: no record was lost, but the server would not start.
 
 Z19 was first caught by PROP. A review found that PROP missed it in about 2 runs out of 100, because hypothesis did not always reach a limit, so it now points at the unit test, which caught it in 30 runs out of 30 (DESIGN.md 11.3 item 27).
 
-Z9 needs a crash between a lease and the next commit. The crash rate and the load of the simulation were raised until an early seed caught it.
+Z9 needs a reply released between a lease and the next commit. Since M4 the simulated server is the real loop, which commits everything before it releases anything, so SIM can no longer see Z9; CE over the queue workload, which releases replies after every disk operation, catches it (DESIGN.md 11.4 item 16).
+
+Z23 to Z31 are the M4 entries (DESIGN.md 11.4 item 17). Z23 sent the enqueue without its key, so a retry made a second job (H7). Z24 left the connection open after a bad frame. Z25 waited for the rest of a frame that claims 4 GiB instead of refusing it. Z26 kept the connection after a timeout, so the retry received the reply to the old request and failed again. Z27 never dropped a client that stopped reading, and its socket waited for a close that never came (`TimeoutError`). Z28 let one connection's pipeline fill the batch. Z29 let the server's clock go back. Z30 crashed the server with `KeyError` on a request without an id. Z31 accepted one connection per event, so 2 of 3 waiting connections stayed in the queue. Z27 takes long because its test waits for the stall timeout and then for a socket timeout.
+
+Z32 to Z34 came from the M4 review (DESIGN.md 11.4 items 12, 22 and 25). Z32 removed the check that the op is a string, so `"op": []` raised `TypeError` and ended the server. Z33 started every iteration at the first connection, so the connections after a full batch never ran. Z34 removed the reply gate in the server; the test replaces the commit by one that syncs nothing, and the reply was sent anyway.
 
 Z7 to Z13 and Z19 are planted in `duraq/engine.py`. Z7 is planted in the check that `ack` and `nack` share, so it affects both. Z13 makes expiry fire up to 1 s early.
 
@@ -205,11 +279,15 @@ A review after M3 planted more one-line breaks with scripts that are not in this
 
 An independent check after the review planted 20 more one-line breaks on copies (15 in the M3 code of `duraq/`, 5 in `SimDisk`, the enumerator and the simulation; the zoo was included for the test files), with a script outside the project, on Python 3.14.0. 19 made a test fail. One of the 19, the enumerator ignoring subset mode, failed only the exact crash-state count of CE compaction. The miss was the SIM restart check weakened to accept a recovery one record short: the G5 check after it still failed such a run, so no test pinned the first check. `test_restart_check_sees_a_lost_committed_record` was added for it and fails with that break.
 
-Two breaks are known and not caught, because no rule can see them (above): the simulated server not clamping its clock, and keeping `last now` across a restart. Planted on a copy, `pytest tests/test_sim.py::test_sim_seeds` passes with either one. The full suite still fails, but only because the pinned history hashes of the determinism test change, not because a rule breaks.
+One M4 break is known and not caught: KILL cannot see a missing sync. With Z1 planted, 3 rounds of 20 kills passed on a copy, because a killed process keeps the page cache. The server's reply gate was the other one: each loop iteration commits everything before it releases anything, so removing the check passed the suite. Since the M4 review a unit test replaces the commit by one that syncs nothing, and Z34 removes the check (DESIGN.md 11.4 item 12).
+
+The M4 review found nine defects in the server and the client, each now fixed with a test that failed before the fix (DESIGN.md 11.4 items 21 to 28): a second `serve` on the same directory ran recovery on the live files; an op that is a JSON list or object ended the server; idle connections took the descriptors a roll needs (exit 70); one connection could queue 64 MiB of replies in one iteration; connections after a full batch were starved; a half-closed connection lost its replies; the stall timer followed wall-clock jumps; an interrupted client call left a reply in the socket for the next call; and `Unknown` dropped the replies of a pipeline that did arrive. The review also planted one-line breaks that passed the suite; a test was added for each (DESIGN.md 11.4 item 31). After the fixes, 31 breaks (those of the review that apply, and the reversal of each fix) were planted again on copies with a script outside the project; each made its test fail.
+
+Two breaks were known and not caught after M3, because no rule can see them (above): the server not clamping its clock, and keeping `last now` across a restart. Since M4 the clamp is caught by a unit test (Z29). Keeping `last now` across a restart is still seen by no test except the pinned DET hashes.
 
 ## Benchmarks
 
-Machine for all: macOS 27.2.1, arm64 (Apple silicon), on AC power, 2026-12-08. B0, B1 and B2 ran on Python 3.15.2 before M3; the code they measure did not change in M3 except for a byte count in `Wal.commit`. B4, B5 and B6 ran on Python 3.14.0 and B8 on 3.15.2, after the M3 review. The machine was not idle: the 1-minute load average was 2.4 when B0 started, 2.1 for B1, 1.7 for B2, 21 for B4, 31 for B5, 32 for B6 and 43 for B8 (recorded in each JSON file). Other work shared the machine, so the times of B4, B5, B6 and B8 are high and vary; the byte and record counts do not depend on load. The model name was not recorded: the `sysctl` call returned nothing in the environment where the benchmarks ran. Raw samples are in `bench/results/`. The tables below are printed from those files by `--table`. The commit recorded in each file is the last commit before the run; the M3 code was not committed when B4, B5, B6 and B8 ran.
+Machine for all: macOS 27.2.1, arm64 (Apple silicon), on AC power, 2026-12-08. B0, B1 and B2 ran on Python 3.15.2 before M3; the code they measure did not change in M3 except for a byte count in `Wal.commit`. B4, B5 and B6 ran on Python 3.14.0 and B8 on 3.15.2, after the M3 review. The machine was not idle: the 1-minute load average was 2.4 when B0 started, 2.1 for B1, 1.7 for B2, 21 for B4, 31 for B5, 32 for B6 and 43 for B8 (recorded in each JSON file). Other work shared the machine, so the times of B4, B5, B6 and B8 are high and vary; the byte and record counts do not depend on load. The model name was not recorded: the `sysctl` call returned nothing in the environment where the benchmarks ran. Raw samples are in `bench/results/`. The tables below are printed from those files by `--table`. The commit recorded in each file is the last commit before the run; the M3 code was not committed when B4, B5, B6 and B8 ran, nor the M4 code when B3, B7 and B10 ran. B3, B7 and B10 ran on Python 3.14.8 after M4, on a much busier machine: load average 76 to 138 when their runs started (model `Mac17,13`, recorded this time). They ran again after the M4 review, on 2026-12-09, at load average 136 to 218; the tables below are from that run, and the first run is summed up under each. Their absolute numbers are low and vary a lot; read them as what this machine did then, not as what the code can do.
 
 ### B0: what a sync costs
 
@@ -323,6 +401,40 @@ Runs: 5 of 200000 jobs each, payload 100 B, sync mode none (page cache only). On
 
 With one job per commit, the `cProfile` run spent the most time in `os.write` (1.0 of 4.1 s), then `encode_batch` and `State.apply`. With 16 and 256 jobs per commit, `State.apply`, `Wal.append`, `Engine.enqueue` and `Engine._write` lead, and the write takes under 0.1 s. In mode `full`, B1 measured about 220 to 320 commits per second on this drive. By arithmetic, not measurement: at three commits per cycle that allows about 70 to 105 × k jobs per second, below the figures above for every k measured here.
 
+### B3: the server on loopback
+
+`python3 bench/server_bench.py b3 --dir DIR` (5 min 44 s; DIR on the internal drive). The server runs in a child process exactly as `serve()` runs, with timers around each loop iteration and each commit. Load generators run in 4 other processes, each with its own connections. A job is three requests: enqueue (100-byte payload, a key), lease of 1 job, ack. Closed loop: each client has one request in flight. Open loop: jobs arrive at fixed times at 50%, 80% and 95% of the best closed-loop rate in mode `full`, spread over 64 connections, and a job's latency counts from its scheduled arrival, so a slow reply cannot hide queueing. Sync mode `full` uses `F_FULLFSYNC`; mode `none` writes to the page cache only and says nothing about durability. Raw results (quantile sketches of every latency, the histogram of records per commit, GC passes, load average) are in `bench/results/b3-2026-12-09T000757.json.gz`. "Op" is any of the three requests; "Loop outside the commit" is the time of one iteration without its commit.
+
+Runs: 5 per row, 4 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 160 to 192. Values from the median run by jobs/s.
+
+| Kind | Engine | Sync | Clients or load | Jobs/s | Range | Records per commit p50 / max | Commits/s | Op p50 / p99 / max ms | Lease p50 / p99 ms | Job p50 / p99 / max ms | Loop outside the commit p50 / p99 / max ms | GC passes gen 0 / 1 / 2 | Longest GC pass ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| closed | duraq | full | 1 client | 24 | 24 to 54 | 1 / 1 | 72 | 11.2 / 46.7 / 53.0 | 11.3 / 40.4 | - | 0.1 / 14.8 / 16.6 | 0 / 0 / 0 | 0.0 |
+| closed | duraq | full | 4 clients | 89 | 72 to 102 | 2 / 4 | 118 | 13.1 / 41.8 / 55.3 | 13.1 / 41.7 | - | 0.1 / 10.5 / 18.8 | 1 / 0 / 0 | 0.3 |
+| closed | duraq | full | 16 clients | 259 | 185 to 272 | 9 / 16 | 88 | 16.5 / 74.2 / 97.4 | 15.6 / 72.6 | - | 0.2 / 20.1 / 22.7 | 2 / 0 / 0 | 0.2 |
+| closed | duraq | full | 64 clients | 865 | 701 to 903 | 44 / 64 | 63 | 16.7 / 119.3 / 157.3 | 16.6 / 119.1 | - | 0.6 / 17.8 / 36.8 | 2 / 0 / 0 | 0.0 |
+| closed | duraq | full | 256 clients | 1,762 | 1,224 to 2,290 | 209 / 256 | 27 | 23.4 / 242.9 / 285.9 | 23.7 / 242.9 | - | 2.2 / 66.6 / 122.1 | 4 / 0 / 0 | 0.1 |
+| open | duraq | full | 50% (881 jobs/s offered, done in 4.06 s) | 869 | 859 to 872 | 50 / 233 | 44 | 26.8 / 139.2 / 196.3 | 25.0 / 126.2 | 98.4 / 256.9 / 308.3 | 0.7 / 41.7 / 43.0 | 3 / 0 / 0 | 0.2 |
+| open | duraq | full | 80% (1,409 jobs/s offered, done in 4.15 s) | 1,378 | 1,261 to 1,392 | 56 / 276 | 64 | 20.1 / 99.7 / 124.6 | 19.2 / 100.6 | 70.3 / 261.5 / 286.7 | 0.7 / 28.1 / 29.0 | 4 / 0 / 0 | 0.3 |
+| open | duraq | full | 95% (1,673 jobs/s offered, done in 4.27 s) | 1,620 | 1,499 to 1,656 | 87 / 576 | 38 | 42.9 / 284.7 / 357.4 | 39.5 / 237.1 | 155.2 / 590.6 / 696.3 | 1.3 / 43.5 / 74.3 | 6 / 0 / 0 | 0.2 |
+| closed | duraq | none | 1 client | 362 | 134 to 650 | 1 / 1 | 1,084 | 0.3 / 9.4 / 184.1 | 0.3 / 9.7 | - | 0.0 / 0.3 / 160.3 | 3 / 0 / 0 | 0.0 |
+| closed | duraq | none | 4 clients | 1,306 | 584 to 1,610 | 2 / 4 | 2,270 | 0.3 / 5.7 / 379.5 | 0.3 / 4.9 | - | 0.0 / 0.2 / 202.1 | 8 / 0 / 0 | 0.0 |
+| closed | duraq | none | 16 clients | 1,544 | 859 to 1,785 | 7 / 16 | 648 | 0.7 / 108.9 / 253.1 | 0.7 / 117.6 | - | 0.1 / 0.5 / 250.9 | 5 / 0 / 0 | 0.0 |
+| closed | duraq | none | 64 clients | 1,969 | 1,379 to 2,324 | 46 / 64 | 149 | 2.3 / 197.4 / 316.5 | 2.3 / 197.6 | - | 0.5 / 55.7 / 308.6 | 5 / 0 / 0 | 0.0 |
+| closed | duraq | none | 256 clients | 1,854 | 1,329 to 2,448 | 191 / 256 | 32 | 9.7 / 254.2 / 266.1 | 9.9 / 254.4 | - | 1.9 / 88.7 / 134.7 | 4 / 0 / 0 | 0.1 |
+
+What it shows. The machine was even busier than in the first run, so read the numbers as what it did that night:
+
+- One client that does not pipeline gets one record per commit: 72 commits per second, so 24 jobs per second (range 24 to 54), with a median request time of 11.2 ms. DESIGN.md predicted about 200 commits per second from B0. At low load the prediction held (next paragraph); in this run it did not.
+- Group commit works through the server: with 256 clients a commit carried a median of 209 records, and the server did 1,762 jobs per second (5,286 requests per second) at 27 commits per second. More clients wait for the same sync.
+- In mode `none` the numbers vary from 1,329 to 2,448 jobs per second at 256 clients. They measure the busy CPU, not the drive.
+- Open loop: the Jobs/s column is the jobs completed divided by the time the server took for them ("done in"). At 50% of the best closed-loop rate (881 jobs/s offered) a job took 98 ms at the median and 257 ms at p99, from its arrival to its ack. Before the M4 review this column showed the offered rate, whatever the server did; `--table` now prints the fixed column for the older files too.
+- The loop outside the commit had a median of 0.0 to 2.2 ms per iteration. No generation-2 GC pass ran inside a measuring window.
+
+The first run, after M4 and before its review (2026-12-08, load average 110 to 138, `bench/results/b3-2026-12-08.json.gz`), did about twice as much: 48 jobs per second with one client and 3,926 with 256 in mode `full`; in the open loop 1,937, 2,709 and 3,635 jobs per second against 1,963, 3,141 and 3,729 offered. How much of the difference is the load and how much the review's changes to the loop was not measured.
+
+Load matters most. A run of the same command during the review, on the M4 code before its fixes, at load average 16 to 26 (`bench/results/b3-2026-12-08T222947.json.gz`), gave 252 commits per second with one client (84 jobs per second, median request 3.9 ms), above the 200 predicted, and 8,361 jobs per second with 256 clients (range 8,137 to 8,932), 256 records per commit. That is 1.75 and 2.1 times the first run (load 110 to 138), and 3.5 and 4.7 times the table here. Read the absolute numbers in this section with that in mind.
+
 ### B4: recovery time
 
 `uv run python bench/recovery_bench.py` (74 s at load average 21). A workload of N jobs runs through the engine on `RealDisk` in sync mode `none`: rounds of 256 jobs with a 16-byte key and a 100-byte payload, each leased and acked; one in ten is nacked first and one in twenty expires first. N / 10 more jobs are enqueued at the end and stay ready. The workload runs twice: with one segment that never rolls, so recovery replays every record, and with the default 16 MiB segments, so rolls and compactions happen as in use. Then `open_engine` on that directory is timed, 5 times: recovery, loading the snapshot, replaying the records after it, and rebuilding the heaps. The directory needs no repair, so recovery writes nothing. The files were just written, so they are read from the page cache; a cold read from the drive was not measured.
@@ -389,6 +501,20 @@ Runs: 5 per row, each in a new process. Values: median run, and the range.
 
 A ready job with a 100-byte payload and a 16-byte key costs about 503 bytes of Python memory, so about 390 bytes beyond its payload and key. With a 1 KiB payload it costs 1,427 bytes, the same overhead. A remembered key costs about 491 bytes, so a full window of 65,536 keys is about 32 MB. At the default limits (100,000 jobs, 64 MiB of payload, 65,536 keys) this suggests roughly 64 MiB + 40 MB + 32 MB of Python memory. That is arithmetic from these rows, not a measurement of a full queue.
 
+### B7: the garbage collector
+
+`python3 bench/server_bench.py b7 --dir DIR` (3 min 5 s). Before each run, 100,000 jobs are enqueued in process and committed; the server then recovers them, so it holds a large heap. 64 closed-loop clients only enqueue, for 10 s after 0.5 s of warm-up, with the collector on, frozen after recovery (`gc.freeze()`), and off. Raw results, including every GC pass with its generation and length, are in `bench/results/b7-2026-12-09T001340.json.gz` (after the M4 review) and `bench/results/b7-2026-12-08.json.gz` (before it).
+
+Runs: 5 per row, 10 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 176 to 196. Values from the median run by jobs/s.
+
+| Kind | Engine | Sync | Clients or load | Jobs/s | Range | Records per commit p50 / max | Commits/s | Op p50 / p99 / max ms | Lease p50 / p99 ms | Job p50 / p99 / max ms | Loop outside the commit p50 / p99 / max ms | GC passes gen 0 / 1 / 2 | Longest GC pass ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| b7 | duraq | full | 64 enqueuers, gc on | 3,247 | 2,489 to 4,474 | 48 / 64 | 73 | 13.0 / 83.8 / 159.2 | - | - | 0.6 / 21.5 / 43.6 | 30 / 3 / 0 | 0.8 |
+| b7 | duraq | full | 64 enqueuers, gc freeze | 3,171 | 2,347 to 3,949 | 49 / 64 | 70 | 12.6 / 129.9 / 219.9 | - | - | 0.5 / 44.6 / 83.7 | 30 / 2 / 0 | 3.4 |
+| b7 | duraq | full | 64 enqueuers, gc off | 3,526 | 2,366 to 3,676 | 50 / 64 | 76 | 9.6 / 108.3 / 178.9 | - | - | 0.5 / 32.0 / 163.5 | 0 / 0 / 0 | 0.0 |
+
+No generation-2 pass ran inside any 10 s window, in any mode; the longest pass was 3.4 ms (generation 0 or 1). So this run measured no difference between the three modes: their ranges overlap. The 163.5 ms maximum of the loop with the collector off is not a GC pause; no pass ran. The first run (2026-12-08, load average 93 to 135) gave 7,237, 6,714 and 6,801 jobs per second, also with overlapping ranges and no generation-2 pass. A run during the review, on the M4 code before its fixes, at load average 21 to 28 (`bench/results/b7-2026-12-08T224108.json.gz`), differed: with the collector on, one generation-2 pass of 18.0 ms ran inside a window, and the median run did 8,235 jobs per second (range 7,464 to 11,843), against 12,267 with the collector frozen and 12,085 with it off. So the result varies between runs, and whether freezing after recovery helps is not settled by these runs. None of them ran long enough to see how often a generation-2 pass comes with a full heap.
+
 ### B8: the cost of the simulation
 
 `uv run python bench/sim_bench.py` (11 s). Seeds 0 to 199 of `tests/sim.py`, as in the SIM test, then the checker on each history. Raw per-seed times and counts are in `bench/results/b8-2026-12-08.json`. Run after the M3 review.
@@ -403,6 +529,33 @@ Events per seed: min 572, median 1,989, max 5,648.
 
 An event is one call from the event heap: a server step, a client request, a reply, a restart, a clock jump or a check. A step with nothing pending does little work, so events per second depends on that mix. In M2 the same 200 seeds ran at about 970,000 events per second (load average 2.0). After M3 they ran at about 475,000 (load average 9.2), and after the M3 review at about 222,000 (load average 43). The simulation now replays the whole log at every restart to check G5, and rolls and compacts. How much of the drop is that work and how much is the busier machine was not measured. The M1 part of B8 (crash states per second) is in the CE output above.
 
+### B10: a plain alternative, sqlite3
+
+`python3 bench/server_bench.py b10 --dir DIR` (6 min 51 s). The same server loop, protocol, load generators and payloads as B3, over a sqlite3 table instead of the duraq engine (`bench/sqlite_engine.py`, SQLite 3.50.4): one transaction per loop iteration, `PRAGMA fullfsync=ON`, `synchronous=FULL`, journal modes WAL and DELETE. It implements only what B3 calls: enqueue with a key, lease, ack, expiry. No nack, no dead letters, no window of completed keys. Raw results are in `bench/results/b10-2026-12-09T001646.json.gz` (after the M4 review) and `bench/results/b10-2026-12-08.json.gz` (before it).
+
+Runs: 5 per row, 4 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 136 to 218. Values from the median run by jobs/s.
+
+| Kind | Engine | Sync | Clients or load | Jobs/s | Range | Records per commit p50 / max | Commits/s | Op p50 / p99 / max ms | Lease p50 / p99 ms | Job p50 / p99 / max ms | Loop outside the commit p50 / p99 / max ms | GC passes gen 0 / 1 / 2 | Longest GC pass ms |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| closed | sqlite-wal | full | 1 client | 38 | 36 to 43 | 1 / 1 | 114 | 5.8 / 38.1 / 83.7 | 5.9 / 42.1 | - | 0.2 / 12.3 / 39.2 | 1 / 0 / 0 | 0.3 |
+| closed | sqlite-wal | full | 4 clients | 84 | 55 to 89 | 2 / 4 | 121 | 10.0 / 92.1 / 117.6 | 10.0 / 65.5 | - | 0.2 / 10.6 / 37.9 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-wal | full | 16 clients | 338 | 284 to 429 | 9 / 16 | 113 | 12.2 / 75.4 / 131.2 | 12.1 / 61.3 | - | 0.4 / 8.4 / 29.6 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-wal | full | 64 clients | 691 | 530 to 1,229 | 49 / 63 | 45 | 14.3 / 167.2 / 201.0 | 14.4 / 167.1 | - | 0.9 / 58.6 / 59.1 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-wal | full | 256 clients | 2,290 | 1,718 to 3,341 | 240 / 256 | 33 | 20.1 / 142.3 / 200.5 | 20.2 / 142.5 | - | 3.2 / 46.2 / 50.8 | 0 / 0 / 0 | 0.0 |
+| open | sqlite-wal | full | 50% (1,145 jobs/s offered, done in 4.26 s) | 1,086 | 1,069 to 1,129 | 98 / 528 | 26 | 56.6 / 317.1 / 419.8 | 50.1 / 317.8 | 255.9 / 574.8 / 697.8 | 1.8 / 138.1 / 227.6 | 0 / 0 / 0 | 0.0 |
+| open | sqlite-wal | full | 80% (1,832 jobs/s offered, done in 4.27 s) | 1,737 | 1,714 to 1,772 | 69 / 452 | 48 | 16.8 / 185.3 / 253.9 | 14.1 / 155.7 | 109.1 / 331.5 / 403.8 | 1.5 / 90.6 / 135.7 | 0 / 0 / 0 | 0.0 |
+| open | sqlite-wal | full | 95% (2,175 jobs/s offered, done in 4.18 s) | 2,142 | 2,081 to 2,152 | 108 / 438 | 49 | 20.4 / 143.3 / 188.5 | 16.7 / 133.7 | 99.9 / 282.1 / 311.9 | 1.9 / 42.1 / 96.7 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-delete | full | 1 client | 18 | 14 to 20 | 1 / 1 | 52 | 16.1 / 41.7 / 57.3 | 17.4 / 46.3 | - | 0.5 / 3.9 / 5.3 | 1 / 0 / 0 | 0.5 |
+| closed | sqlite-delete | full | 4 clients | 36 | 19 to 44 | 2 / 4 | 53 | 33.6 / 87.0 / 90.4 | 33.3 / 68.6 | - | 0.5 / 3.8 / 5.6 | 1 / 0 / 0 | 0.2 |
+| closed | sqlite-delete | full | 16 clients | 140 | 108 to 182 | 9 / 16 | 47 | 36.6 / 89.1 / 107.1 | 36.4 / 89.0 | - | 0.6 / 18.2 / 33.5 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-delete | full | 64 clients | 556 | 480 to 674 | 49 / 64 | 37 | 32.6 / 139.6 / 164.2 | 32.8 / 149.0 | - | 1.5 / 11.0 / 28.5 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-delete | full | 256 clients | 2,034 | 1,373 to 2,372 | 243 / 256 | 27 | 33.3 / 226.7 / 273.9 | 33.7 / 226.9 | - | 5.1 / 15.1 / 15.5 | 0 / 0 / 0 | 0.0 |
+| open | sqlite-delete | full | 50% (1,017 jobs/s offered, done in 4.13 s) | 985 | 962 to 989 | 82 / 183 | 35 | 36.8 / 106.5 / 144.0 | 34.0 / 99.7 | 120.0 / 225.5 / 281.2 | 2.3 / 15.4 / 16.7 | 0 / 0 / 0 | 0.0 |
+| open | sqlite-delete | full | 80% (1,628 jobs/s offered, done in 4.10 s) | 1,584 | 1,572 to 1,590 | 117 / 262 | 41 | 27.6 / 88.8 / 109.3 | 23.3 / 88.6 | 93.0 / 180.5 / 212.4 | 2.2 / 11.0 / 11.6 | 0 / 0 / 0 | 0.0 |
+| open | sqlite-delete | full | 95% (1,933 jobs/s offered, done in 4.45 s) | 1,861 | 1,737 to 1,879 | 125 / 709 | 36 | 33.4 / 222.2 / 296.1 | 32.5 / 235.0 | 99.1 / 527.0 / 573.4 | 2.8 / 51.2 / 52.8 | 0 / 0 / 0 | 0.0 |
+
+Published as it came out. On this machine, under this load, sqlite3 in WAL mode with full syncs did as well as duraq: 38 jobs per second with one client (duraq 24 in B3 above) and 2,290 with 256 clients (duraq 1,762; the ranges overlap). In DELETE mode it did 18 jobs per second with one client and 2,034 with 256. The first runs gave the same picture: WAL 48 and 4,502 (duraq 48 and 3,926), DELETE 20 and 2,770. So did the review's run at load average 12 to 28 (`bench/results/b10-2026-12-08T223446.json.gz`): WAL 82 and 7,856 (duraq 84 and 8,361 at load 16 to 26), DELETE 25 and 2,746. B3 and B10 did not run at the same load (160 to 192 against 136 to 218 in the second runs), so small differences mean nothing. What duraq has that this table does not show: nack, backoff, dead letters, the key window, the crash tests of this README, and a log format whose recovery is tested at every disk operation.
+
 ## How to run
 
 ```
@@ -410,21 +563,27 @@ uv run --with pytest --with hypothesis pytest -q           # all tests, includin
 uv run --with pytest --with hypothesis pytest -q -s tests/test_crash_wal.py::test_ce_standard_workload
 uv run --with pytest --with hypothesis pytest -q -s tests/test_crash_compact.py::test_ce_compaction_workload
 uv run --with pytest --with hypothesis python tests/zoo.py # the zoo table
-uv run python bench/sync_bench.py                          # B0, writes bench/results/b0-DATE.json
-uv run python bench/wal_bench.py                           # B1, writes bench/results/b1-DATE.json
+uv run python bench/sync_bench.py                          # B0, writes bench/results/b0-TIME.json
+uv run python bench/wal_bench.py                           # B1, writes bench/results/b1-TIME.json
 uv run python bench/wal_bench.py --table bench/results/b1-2026-12-08.json
-uv run python bench/engine_bench.py                        # B2, writes bench/results/b2-DATE.json
-uv run python bench/recovery_bench.py                      # B4, writes bench/results/b4-DATE.json
-uv run python bench/snapshot_bench.py                      # B5, writes bench/results/b5-DATE.json
-uv run python bench/memory_bench.py                        # B6, writes bench/results/b6-DATE.json
-uv run python bench/sim_bench.py                           # B8 (simulator), writes bench/results/b8-DATE.json
+uv run python bench/engine_bench.py                        # B2, writes bench/results/b2-TIME.json
+uv run python bench/recovery_bench.py                      # B4, writes bench/results/b4-TIME.json
+uv run python bench/snapshot_bench.py                      # B5, writes bench/results/b5-TIME.json
+uv run python bench/memory_bench.py                        # B6, writes bench/results/b6-TIME.json
+uv run python bench/sim_bench.py                           # B8 (simulator), writes bench/results/b8-TIME.json
 uv run python -m duraq inspect DIR                         # list, verify and hash a data directory
+uv run python -m duraq serve --dir DIR --port 7711         # serve DIR on 127.0.0.1:7711 until SIGTERM or Ctrl-C
+PYTHONPATH=.:tests uv run python tests/kill.py 50 20       # KILL: 50 rounds of 20 SIGKILLs, then the checker
+uv run python bench/server_bench.py b3                     # B3, writes bench/results/b3-TIME.json.gz (also b7, b10)
+uv run --no-project python tools/line_budget.py            # the line budget CI checks
 uv run --with pytest --with hypothesis pytest -q -s tests/test_sim.py::test_sim_seeds
 uv run --with pytest --with hypothesis pytest -q tests/test_sim.py::test_sim_seeds --seed 17   # one seed
 PYTHONPATH=. uv run python tests/sim.py 17                 # history hash and counts of seed 17
 ```
 
-The benchmarks accept `--runs`. B0 and B1 accept `--samples` or `--commits`, B2, B4 and B6 `--jobs`, B8 `--seeds`. B0, B1, B2, B4 and B5 accept `--dir` to measure a directory on another drive, and each accepts `--table FILE` to print the table of a result file.
+The server tests, KILL and B3, B7 and B10 start processes and bind ports on 127.0.0.1. A sandbox that blocks local binding makes them fail with `PermissionError` (EPERM).
+
+The benchmarks accept `--runs`. B0 and B1 accept `--samples` or `--commits`, B2, B4 and B6 `--jobs`, B8 `--seeds`. B0, B1, B2, B3, B4, B5, B7 and B10 accept `--dir` to measure a directory on another drive, and each accepts `--table FILE` to print the table of a result file. TIME is the UTC date and time of the run, such as `2026-12-08T234512`, so a second run never replaces a published file; files written before this change carry the date only.
 
 `inspect` prints one line per file, then the verdict. For a directory with a snapshot and two segments it prints, for example:
 
@@ -440,7 +599,7 @@ It runs recovery on a copy, so it never truncates or removes anything in `DIR`. 
 
 ## Not built yet
 
-Everything after M3 in DESIGN.md section 11 is planned: the server, the client, the batch limits, a simulated network and a real kill loop (M4), an outside checker (M5), replication (M6). Admission by log size was not built; compaction bounds the log instead (above).
+Everything after M4 in DESIGN.md section 11 is planned: an outside checker (M5) and replication (M6). Admission by log size was not built; compaction bounds the log instead (above). The server has no authentication, no TLS, and no option to listen on an address other than 127.0.0.1.
 
 ## License
 

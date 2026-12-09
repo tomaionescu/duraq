@@ -1,6 +1,7 @@
 """Shared by the benchmarks: machine facts, percentiles, result files."""
 
 import datetime
+import gzip
 import json
 import math
 import os
@@ -41,6 +42,14 @@ def pct(samples: list[int], q: float) -> int:
 
 def save(name: str, result: dict) -> pathlib.Path:
     RESULTS.mkdir(exist_ok=True)
-    path = RESULTS / f"{name}-{result['meta']['date'][:10]}.json"
-    path.write_text(json.dumps(result))
+    text = json.dumps(result)
+    big = len(text) > 1_000_000  # the server benchmarks keep every sample: 1 to 14 MB as text
+    path = RESULTS / f"{name}-{result['meta']['date'][:19].replace(':', '')}.json{'.gz' if big else ''}"
+    with (gzip.open if big else open)(path, "xt") as f:  # x: date and time in the name, never overwrite
+        f.write(text)
     return path
+
+
+def load(path: str) -> dict:
+    with (gzip.open if str(path).endswith(".gz") else open)(path, "rt") as f:
+        return json.load(f)

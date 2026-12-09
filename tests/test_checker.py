@@ -89,6 +89,14 @@ def test_h4_attempt_repeats():
     assert rules(History().enqueue().lease().lease(now=50).ack().dead_list()) == {"H4"}
 
 
+def test_h4_one_attempt_in_two_overlapping_leases():
+    """Two lease calls in flight at once that both get attempt 1: the order of completion cannot show it."""
+    h = History().enqueue()
+    h.events += [("invoke", 0, 10, "lease", (1, 1000)), ("invoke", 0, 11, "lease", (1, 1000)),
+                 ("ok", 0, 10, ("OK", [(1, 1, 1010, P)])), ("ok", 0, 11, ("OK", [(1, 1, 1010, P)]))]
+    assert rules(h.ack().dead_list()) == {"H4"}
+
+
 def test_h5_ok_ack_after_a_higher_attempt_was_leased():
     assert rules(History().enqueue().lease().lease(attempt=2, now=2000).ack(attempt=1).dead_list()) == {"H5"}
 
