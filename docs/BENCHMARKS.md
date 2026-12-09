@@ -4,10 +4,11 @@ Every table below is printed by the benchmark's own script from a result file in
 
 ## Machine and load
 
-- **Machine:** one laptop, macOS 27.2.1 on arm64 (Apple silicon), on AC power, internal SSD. B3 to B12 record the model `Mac17,13`; B0 to B2 recorded no model.
+- **Machine:** one laptop, macOS 27.2.1 on arm64 (Apple silicon), internal SSD. B3 to B12 record the model `Mac17,13`; B0 to B2 recorded no model.
+- **Power:** B0 to B2 ran on AC power, B3 to B12 on battery power, as each file records.
 - **Python:** 3.14.0 for B3 to B12, 3.15.2 for B0 to B2.
-- **Load:** the 1-minute load average when each run started is in each table's first line, or below. B0 to B2 ran at 1.7 to 2.4, the others at 2 to 5. Other work shared the machine, so times vary from run to run. Byte and record counts do not depend on load.
-- **Code:** B3 to B10 ran on 2026-12-09 on the M6 commit `bdc50d9`; B12 ran the same day on the M6 code just before it was committed (the file records the commit before it, `1d0ca91`). B0 and B1 ran on 2026-12-08 on the M1 commit `8e9d8e9`, and B2 on the M2 code before it was committed (the file records `8e9d8e9`). The fixes listed in [CHANGELOG.md](../CHANGELOG.md) under "Unreleased" came after these runs and were not measured.
+- **Load:** the 1-minute load average when each run started is in each table's first line, or below. B0 to B2 ran at 1.7 to 2.4, the others at 3 to 7. Other work shared the machine, so times vary from run to run. Byte and record counts do not depend on load.
+- **Code:** B3 to B12 ran on 2026-12-09 on the final code commit `f550f08`, which holds the fixes listed in [CHANGELOG.md](../CHANGELOG.md) under "Unreleased". B0 and B1 ran on 2026-12-08 on the M1 commit `8e9d8e9`, and B2 on the M2 code before it was committed (the file records `8e9d8e9`).
 
 Sync modes: `full` uses `F_FULLFSYNC` on macOS and is the only mode that asks the drive to flush. `fsync` is labelled "not power-safe on macOS", and `none` ("page cache only") makes no sync call. The modes other than `full` exist to show what the drive costs and what Python costs; they say nothing about durability.
 
@@ -18,16 +19,16 @@ Every script accepts `--runs` and `--table FILE`. B0 and B1 also accept `--sampl
 | [B0](#b0-what-a-sync-costs) | What does a sync cost | `bench/sync_bench.py` | `b0-2026-12-08.json` |
 | [B1](#b1-group-commit-at-the-log-level) | Does group commit work at the log level | `bench/wal_bench.py` | `b1-2026-12-08.json` |
 | [B2](#b2-the-cpu-ceiling-of-the-engine) | The CPU ceiling of the engine | `bench/engine_bench.py` | `b2-2026-12-08.json` |
-| [B3](#b3-the-server-on-loopback) | Server throughput and latency | `bench/server_bench.py b3` | `b3-2026-12-09T074245.json.gz` |
-| [B4](#b4-recovery-time) | Recovery time | `bench/recovery_bench.py` | `b4-2026-12-09T074150.json` |
-| [B5](#b5-the-snapshot-pause) | The snapshot pause | `bench/snapshot_bench.py` | `b5-2026-12-09T074214.json` |
-| [B6](#b6-memory-per-job-and-per-key) | Memory per job and per key | `bench/memory_bench.py` | `b6-2026-12-09T074227.json` |
-| [B7](#b7-the-garbage-collector) | The garbage collector | `bench/server_bench.py b7` | `b7-2026-12-09T074745.json.gz` |
-| [B8](#b8-the-cost-of-the-simulation) | The cost of the simulation | `bench/sim_bench.py` | `b8-2026-12-09T074237.json` |
+| [B3](#b3-the-server-on-loopback) | Server throughput and latency | `bench/server_bench.py b3` | `b3-2026-12-09T103736.json.gz` |
+| [B4](#b4-recovery-time) | Recovery time | `bench/recovery_bench.py` | `b4-2026-12-09T103640.json` |
+| [B5](#b5-the-snapshot-pause) | The snapshot pause | `bench/snapshot_bench.py` | `b5-2026-12-09T103704.json` |
+| [B6](#b6-memory-per-job-and-per-key) | Memory per job and per key | `bench/memory_bench.py` | `b6-2026-12-09T103717.json` |
+| [B7](#b7-the-garbage-collector) | The garbage collector | `bench/server_bench.py b7` | `b7-2026-12-09T104235.json.gz` |
+| [B8](#b8-the-cost-of-the-simulation) | The cost of the simulation | `bench/sim_bench.py` | `b8-2026-12-09T103728.json` |
 | B9 | Do the tests fail | `tests/zoo.py` | [the zoo table in TESTING.md](TESTING.md#the-bug-zoo) |
-| [B10](#b10-a-plain-alternative-sqlite3) | A plain alternative: sqlite3 | `bench/server_bench.py b10` | `b10-2026-12-09T075100.json.gz` |
+| [B10](#b10-a-plain-alternative-sqlite3) | A plain alternative: sqlite3 | `bench/server_bench.py b10` | `b10-2026-12-09T104517.json.gz` |
 | B11 | The outside checker's verdict | `.github/workflows/chaos.yml` | [`chaos/results/`](../chaos/results/README.md) |
-| [B12](#b12-the-cost-of-a-follower) | The cost of a follower | `bench/server_bench.py b12` | `b12-2026-12-09T063632.json.gz` |
+| [B12](#b12-the-cost-of-a-follower) | The cost of a follower | `bench/server_bench.py b12` | `b12-2026-12-09T105122.json.gz` |
 
 `bench/results/` also holds `kill-2026-12-09T094804.txt`, the full output of the KILL long run ([TESTING.md](TESTING.md#kill-the-real-server-killed-with-sigkill)).
 
@@ -137,50 +138,50 @@ Runs: 5 of 200000 jobs each, payload 100 B, sync mode none (page cache only). On
 | 16 | 436,617 | 434,828 to 439,658 | 900,523 | 1,309,852 | 81,866 |
 | 256 | 556,616 | 545,540 to 560,462 | 1,115,407 | 1,669,849 | 6,523 |
 
-With one job per commit the profile is led by `os.write`, then `encode_batch` and `State.apply`; with 16 and 256 jobs per commit `State.apply`, `Wal.append`, `Engine.enqueue` and `Engine._write` lead. In mode `full` the drive allows about 240 to 310 commits per second (B1), far below these rates, so the server's throughput is set by the sync, not by the engine's CPU time.
+With one job per commit the profile is led by `os.write`, then `encode_batch` and `State.apply`; with 16 and 256 jobs per commit `State.apply`, `Wal.append`, `Engine.enqueue` and `Engine._write` lead. In mode `full` the drive allows 217 to 316 commits per second (B1), far below these rates, so the server's throughput is set by the sync, not by the engine's CPU time.
 
 ## B3: the server on loopback
 
 `python3 bench/server_bench.py b3`. The server runs in a child process exactly as `serve()` runs, with timers around each loop iteration and each commit. Load generators run in 4 other processes, each with its own connections. A job is three requests: enqueue (100-byte payload, a key), lease of 1 job, ack. Closed loop: each client has one request in flight. Open loop: jobs arrive at fixed times at 50%, 80% and 95% of the best closed-loop rate in mode `full`, spread over 64 connections, and a job's latency counts from its scheduled arrival, so a slow reply cannot hide queueing. The Jobs/s of an open-loop row is the jobs completed divided by the time the server took for them ("done in"). "Op" is any of the three requests; "Loop outside the commit" is the time of one loop iteration without its commit. The file holds quantile sketches of every latency, the histogram of records per commit, every GC pass and the load average.
 
-Runs: 5 per row, 4 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 2 to 5. Values from the median run by jobs/s.
+Runs: 5 per row, 4 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 3 to 6. Values from the median run by jobs/s.
 
 | Kind | Engine | Sync | Clients or load | Jobs/s | Range | Records per commit p50 / max | Commits/s | Op p50 / p99 / max ms | Lease p50 / p99 ms | Job p50 / p99 / max ms | Loop outside the commit p50 / p99 / max ms | GC passes gen 0 / 1 / 2 | Longest GC pass ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| closed | duraq | full | 1 client | 82 | 81 to 83 | 1 / 1 | 245 | 4.0 / 7.8 / 14.3 | 4.0 / 6.2 | - | 0.0 / 0.1 / 0.4 | 0 / 1 / 0 | 0.3 |
-| closed | duraq | full | 4 clients | 185 | 165 to 189 | 3 / 3 | 278 | 7.9 / 10.8 / 15.2 | 7.9 / 10.8 | - | 0.1 / 0.2 / 0.5 | 0 / 1 / 0 | 0.3 |
-| closed | duraq | full | 16 clients | 1,057 | 1,047 to 1,080 | 13 / 15 | 257 | 4.2 / 10.0 / 17.0 | 4.2 / 10.0 | - | 0.2 / 0.4 / 0.9 | 0 / 2 / 0 | 0.1 |
-| closed | duraq | full | 64 clients | 3,844 | 3,720 to 3,878 | 62 / 63 | 187 | 5.1 / 12.0 / 20.0 | 5.1 / 12.0 | - | 0.4 / 0.6 / 0.6 | 0 / 8 / 0 | 0.1 |
-| closed | duraq | full | 256 clients | 9,580 | 9,510 to 9,778 | 256 / 256 | 113 | 8.9 / 13.9 / 31.6 | 8.9 / 11.8 | - | 1.1 / 1.3 / 2.1 | 0 / 20 / 0 | 1.0 |
-| open | duraq | full | 50% (4,790 jobs/s offered, done in 4.02 s) | 4,765 | 4,752 to 4,767 | 71 / 115 | 199 | 5.2 / 11.2 / 17.1 | 5.0 / 10.7 | 17.2 / 28.5 / 36.4 | 0.4 / 0.6 / 0.7 | 0 / 11 / 0 | 0.3 |
-| open | duraq | full | 80% (7,664 jobs/s offered, done in 4.02 s) | 7,622 | 7,620 to 7,630 | 115 / 166 | 199 | 5.1 / 11.1 / 16.1 | 5.0 / 10.1 | 17.3 / 25.9 / 34.6 | 0.5 / 0.7 / 1.3 | 0 / 17 / 0 | 0.8 |
-| open | duraq | full | 95% (9,101 jobs/s offered, done in 4.02 s) | 9,058 | 9,050 to 9,073 | 138 / 208 | 196 | 5.2 / 11.1 / 16.4 | 5.1 / 10.1 | 17.5 / 24.8 / 34.9 | 0.6 / 1.0 / 1.7 | 0 / 20 / 0 | 1.0 |
-| closed | duraq | none | 1 client | 5,312 | 5,229 to 5,365 | 1 / 1 | 15,935 | 0.1 / 0.1 / 5.0 | 0.1 / 0.1 | - | 0.0 / 0.0 / 0.9 | 0 / 42 / 0 | 0.9 |
-| closed | duraq | none | 4 clients | 15,558 | 15,268 to 15,587 | 2 / 4 | 23,375 | 0.1 / 0.1 / 4.1 | 0.1 / 0.1 | - | 0.0 / 0.0 / 1.7 | 0 / 76 / 0 | 1.7 |
-| closed | duraq | none | 16 clients | 18,423 | 17,747 to 18,713 | 13 / 16 | 4,277 | 0.2 / 0.5 / 8.0 | 0.2 / 0.5 | - | 0.1 / 0.1 / 1.1 | 0 / 37 / 0 | 1.0 |
-| closed | duraq | none | 64 clients | 17,494 | 17,482 to 17,586 | 62 / 63 | 853 | 1.2 / 2.4 / 5.5 | 1.2 / 2.4 | - | 0.3 / 0.3 / 1.4 | 0 / 31 / 0 | 1.1 |
-| closed | duraq | none | 256 clients | 17,838 | 17,820 to 18,628 | 256 / 256 | 209 | 4.8 / 5.0 / 11.0 | 4.8 / 5.0 | - | 1.0 / 1.2 / 2.0 | 0 / 30 / 0 | 1.0 |
+| closed | duraq | full | 1 client | 81 | 80 to 82 | 1 / 1 | 242 | 4.0 / 7.4 / 13.9 | 4.0 / 7.4 | - | 0.1 / 0.2 / 0.4 | 0 / 1 / 0 | 0.3 |
+| closed | duraq | full | 4 clients | 171 | 162 to 174 | 3 / 3 | 256 | 8.0 / 13.0 / 18.2 | 8.0 / 11.9 | - | 0.1 / 0.2 / 1.8 | 0 / 1 / 0 | 0.4 |
+| closed | duraq | full | 16 clients | 992 | 974 to 1,006 | 12 / 15 | 243 | 4.2 / 11.1 / 18.0 | 4.2 / 10.3 | - | 0.2 / 0.4 / 0.4 | 0 / 2 / 0 | 0.1 |
+| closed | duraq | full | 64 clients | 3,834 | 3,704 to 3,882 | 62 / 63 | 187 | 5.2 / 11.5 / 19.0 | 5.2 / 11.6 | - | 0.5 / 0.6 / 0.6 | 0 / 8 / 0 | 0.1 |
+| closed | duraq | full | 256 clients | 9,501 | 9,373 to 9,847 | 256 / 256 | 112 | 8.9 / 15.4 / 26.1 | 9.0 / 16.1 | - | 1.1 / 2.1 / 2.6 | 0 / 21 / 0 | 0.9 |
+| open | duraq | full | 50% (4,751 jobs/s offered, done in 4.02 s) | 4,728 | 4,723 to 4,728 | 71 / 108 | 196 | 5.2 / 11.1 / 17.4 | 5.1 / 10.6 | 17.4 / 28.9 / 38.6 | 0.4 / 0.7 / 0.7 | 0 / 11 / 0 | 0.3 |
+| open | duraq | full | 80% (7,601 jobs/s offered, done in 4.02 s) | 7,558 | 7,545 to 7,561 | 114 / 186 | 197 | 5.2 / 11.3 / 18.0 | 5.1 / 10.2 | 17.4 / 26.5 / 36.7 | 0.6 / 0.9 / 1.4 | 0 / 17 / 0 | 0.9 |
+| open | duraq | full | 95% (9,026 jobs/s offered, done in 4.03 s) | 8,978 | 8,969 to 8,995 | 138 / 217 | 192 | 5.2 / 11.6 / 17.7 | 5.1 / 10.4 | 17.8 / 27.0 / 37.0 | 0.6 / 1.0 / 1.6 | 0 / 19 / 0 | 1.0 |
+| closed | duraq | none | 1 client | 5,179 | 5,009 to 5,304 | 1 / 1 | 15,536 | 0.1 / 0.1 / 4.9 | 0.1 / 0.1 | - | 0.0 / 0.0 / 1.0 | 0 / 41 / 0 | 0.9 |
+| closed | duraq | none | 4 clients | 15,048 | 14,909 to 15,087 | 2 / 4 | 22,655 | 0.1 / 0.1 / 4.3 | 0.1 / 0.1 | - | 0.0 / 0.0 / 1.5 | 0 / 74 / 0 | 1.5 |
+| closed | duraq | none | 16 clients | 18,005 | 17,653 to 18,070 | 13 / 16 | 4,203 | 0.2 / 0.5 / 5.6 | 0.2 / 0.5 | - | 0.1 / 0.1 / 1.2 | 0 / 37 / 0 | 1.1 |
+| closed | duraq | none | 64 clients | 17,141 | 16,979 to 17,316 | 62 / 63 | 840 | 1.2 / 2.4 / 6.1 | 1.2 / 2.4 | - | 0.3 / 0.3 / 1.5 | 0 / 31 / 0 | 1.2 |
+| closed | duraq | none | 256 clients | 17,527 | 16,027 to 18,759 | 255 / 256 | 206 | 4.8 / 6.6 / 12.2 | 4.9 / 7.0 | - | 1.2 / 1.6 / 3.0 | 0 / 32 / 0 | 1.7 |
 
-- One client that does not pipeline gets one record per commit: 245 commits per second, so 82 jobs per second, with a median request time of 4.0 ms. The design predicted about 200 commits per second from B0.
-- Group commit works through the server: with 256 clients a commit carried a median of 256 records, and the server did 9,580 jobs per second (28,740 requests per second) at 113 commits per second.
-- Open loop at 95% of that rate (9,101 jobs per second offered): every job finished, 17.5 ms at the median from arrival to ack and 24.8 ms at p99.
-- In mode `none` the server did 5,312 jobs per second with one client and about 17,500 to 18,400 with 16 to 256 clients: that is the CPU ceiling of the server loop in Python.
+- One client that does not pipeline gets one record per commit: 242 commits per second, so 81 jobs per second, with a median request time of 4.0 ms. The design predicted about 200 commits per second from B0.
+- Group commit works through the server: with 256 clients a commit carried a median of 256 records, and the server did 9,501 jobs per second (about 28,500 requests per second, three per job) at 112 commits per second.
+- Open loop at 95% of that rate (9,026 jobs per second offered): every job finished, 17.8 ms at the median from arrival to ack and 27.0 ms at p99.
+- In mode `none` the server did 5,179 jobs per second with one client and about 17,100 to 18,000 with 16 to 256 clients: that is the CPU ceiling of the server loop in Python.
 - No generation-2 GC pass ran inside a measuring window; the longest pass was 1.7 ms.
 
 ## B4: recovery time
 
-`python3 bench/recovery_bench.py`. A workload of N jobs runs through the engine on `RealDisk` in sync mode `none`: rounds of 256 jobs with a 16-byte key and a 100-byte payload, each leased and acked; one in ten is nacked first and one in twenty expires first. N / 10 more jobs are enqueued at the end and stay ready. The workload runs twice: with one segment that never rolls, so recovery replays every record, and with the default 16 MiB segments, so rolls and compactions happen as in use. Then `open_engine` on that directory, on `RealDisk` in sync mode `full`, is timed 5 times: recovery (including its sync of the directory and the last segment), loading the snapshot, replaying the records after it, and rebuilding the heaps. The files were just written, so they are read from the page cache; a cold read from the drive was not measured. Load average 3.0.
+`python3 bench/recovery_bench.py`. A workload of N jobs runs through the engine on `RealDisk` in sync mode `none`: rounds of 256 jobs with a 16-byte key and a 100-byte payload, each leased and acked; one in ten is nacked first and one in twenty expires first. N / 10 more jobs are enqueued at the end and stay ready. The workload runs twice: with one segment that never rolls, so recovery replays every record, and with the default 16 MiB segments, so rolls and compactions happen as in use. Then `open_engine` on that directory, on `RealDisk` in sync mode `full`, is timed 5 times: recovery (including its sync of the directory and the last segment), loading the snapshot, replaying the records after it, and rebuilding the heaps. The files were just written, so they are read from the page cache; a cold read from the drive was not measured. Load average 4.3.
 
 Runs: 5 per row. open_engine on RealDisk (sync mode full; nothing is written), warm page cache. Values from the median run.
 
 | Jobs | Records | Snapshot | Segment files | Log bytes | Snapshot bytes | Records replayed | Open s (median) | Range s | Records replayed per second of open |
 |---|---|---|---|---|---|---|---|---|---|
-| 10,000 | 33,994 | no | 1 | 1,883,599 | 0 | 33,994 | 0.016 | 0.013 to 0.023 | 2,134,424 |
-| 10,000 | 33,994 | no | 1 | 1,883,599 | 0 | 33,994 | 0.013 | 0.013 to 0.022 | 2,598,706 |
-| 100,000 | 339,940 | no | 1 | 18,835,774 | 0 | 339,940 | 0.162 | 0.160 to 0.164 | 2,092,671 |
-| 100,000 | 339,940 | yes | 1 | 2,032,017 | 1,674,800 | 24,126 | 0.031 | 0.028 to 0.033 | 785,607 |
-| 1,000,000 | 3,404,476 | no | 1 | 188,627,074 | 0 | 3,404,476 | 2.524 | 2.519 to 3.796 | 1,348,896 |
-| 1,000,000 | 3,404,476 | yes | 1 | 3,917,416 | 11,562,544 | 30,112 | 0.091 | 0.077 to 0.091 | 331,635 |
+| 10,000 | 33,994 | no | 1 | 1,883,599 | 0 | 33,994 | 0.017 | 0.013 to 0.024 | 2,016,874 |
+| 10,000 | 33,994 | no | 1 | 1,883,599 | 0 | 33,994 | 0.013 | 0.013 to 0.017 | 2,607,577 |
+| 100,000 | 339,940 | no | 1 | 18,835,774 | 0 | 339,940 | 0.168 | 0.166 to 0.169 | 2,025,135 |
+| 100,000 | 339,940 | yes | 1 | 2,032,017 | 1,674,800 | 24,126 | 0.031 | 0.030 to 0.032 | 770,572 |
+| 1,000,000 | 3,404,476 | no | 1 | 188,627,074 | 0 | 3,404,476 | 2.607 | 2.593 to 3.981 | 1,306,080 |
+| 1,000,000 | 3,404,476 | yes | 1 | 3,917,416 | 11,562,544 | 30,112 | 0.092 | 0.078 to 0.099 | 327,034 |
 
 Log bytes by record type, 1,000,000 jobs, one segment (188,627,074 bytes):
 
@@ -193,11 +194,11 @@ Log bytes by record type, 1,000,000 jobs, one segment (188,627,074 bytes):
 | ACK | 12,999,168 | 6.9% |
 | RETRY | 3,351,348 | 1.8% |
 
-With 10,000 jobs the log stays under 16 MiB, so the second layout never rolls and is the same as the first. With 1,000,000 jobs and no snapshot, recovery took 2.5 s for 189 MB of log. With compaction, the directory holds an 11.6 MB snapshot and a 3.9 MB segment, and recovery took 0.09 s. The last column divides the records replayed by the whole open time, which includes loading the snapshot, so it is low for the rows with a snapshot. ENQUEUE records are three quarters of the log bytes, because they carry the payload.
+With 10,000 jobs the log stays under 16 MiB, so the second layout never rolls and is the same as the first. With 1,000,000 jobs and no snapshot, recovery took 2.6 s for 189 MB of log. With compaction, the directory holds an 11.6 MB snapshot and a 3.9 MB segment, and recovery took 0.09 s. The last column divides the records replayed by the whole open time, which includes loading the snapshot, so it is low for the rows with a snapshot. ENQUEUE records are three quarters of the log bytes, because they carry the payload.
 
 ## B5: the snapshot pause
 
-`python3 bench/snapshot_bench.py`. N ready jobs with a 16-byte key each are built in memory. 100,000 jobs is the default `max_jobs`; 1,023 jobs of 64 KiB is close to the default `max_bytes` (64 MiB). The loop is blocked for each time below. Load average 2.7.
+`python3 bench/snapshot_bench.py`. N ready jobs with a 16-byte key each are built in memory. 100,000 jobs is the default `max_jobs`; 1,023 jobs of 64 KiB is close to the default `max_bytes` (64 MiB). The loop is blocked for each time below. Load average 3.5.
 
 - **Commit, roll and compact** is the pause as it happens in use. Other jobs are enqueued, leased and acked, so the live jobs stay the same, until the sealed segments reach `max(segment_bytes, 2 × snapshot bytes)`. Then one `engine.commit()` is timed: write and sync its batch, roll (create the new segment, write and sync its header, sync the directory), write the snapshot to a `.tmp` file and sync it, rename it, sync the directory, unlink the old snapshot and every sealed segment, sync the directory again.
 - **Compact alone** is `compact` repeated at one LSN: after the first run there is no sealed segment to unlink, and the rename replaces the snapshot of the run before.
@@ -207,27 +208,27 @@ Runs: 5 per row. Values: median run, and the range over the runs.
 
 | Sync mode | Live jobs | Payload | Snapshot bytes | Commit, roll and compact ms | Range ms | Sealed bytes unlinked | Compact alone ms | Range ms | Encode ms |
 |---|---|---|---|---|---|---|---|---|---|
-| full | 1,000 | 100 B | 142,048 | 24.9 | 22.8 to 25.9 | 16,777,288 | 11.8 | 8.4 to 12.0 | 0.1 |
-| full | 10,000 | 100 B | 1,420,048 | 27.0 | 23.9 to 30.4 | 16,777,288 | 13.7 | 10.7 to 17.0 | 1.3 |
-| full | 100,000 | 100 B | 14,200,048 | 40.8 | 38.6 to 41.9 | 34,308,496 | 28.3 | 26.3 to 29.4 | 14.7 |
-| full | 1,023 | 65,536 B | 67,086,342 | 52.8 | 43.9 to 58.4 | 134,327,488 | 33.9 | 32.8 to 37.3 | 6.4 |
-| none (page cache only) | 1,000 | 100 B | 142,048 | 2.8 | 2.4 to 2.9 | 16,777,288 | 0.5 | 0.4 to 0.5 | 0.1 |
-| none (page cache only) | 10,000 | 100 B | 1,420,048 | 4.2 | 3.9 to 4.5 | 16,777,288 | 1.7 | 1.7 to 1.8 | 1.1 |
-| none (page cache only) | 100,000 | 100 B | 14,200,048 | 18.9 | 18.4 to 19.5 | 34,308,496 | 16.1 | 16.0 to 16.6 | 14.5 |
-| none (page cache only) | 1,023 | 65,536 B | 67,086,342 | 16.9 | 13.2 to 59.5 | 134,327,488 | 11.1 | 10.9 to 13.0 | 5.3 |
+| full | 1,000 | 100 B | 142,048 | 22.9 | 21.3 to 27.3 | 16,777,288 | 11.7 | 8.3 to 12.0 | 0.2 |
+| full | 10,000 | 100 B | 1,420,048 | 25.9 | 25.0 to 31.1 | 16,777,288 | 13.7 | 10.9 to 14.5 | 1.3 |
+| full | 100,000 | 100 B | 14,200,048 | 43.3 | 41.9 to 47.4 | 34,308,496 | 29.7 | 26.6 to 31.7 | 15.3 |
+| full | 1,023 | 65,536 B | 67,086,342 | 51.3 | 48.5 to 63.3 | 134,327,488 | 36.4 | 34.1 to 39.6 | 6.2 |
+| none (page cache only) | 1,000 | 100 B | 142,048 | 3.0 | 2.7 to 3.1 | 16,777,288 | 0.5 | 0.5 to 0.6 | 0.1 |
+| none (page cache only) | 10,000 | 100 B | 1,420,048 | 4.2 | 4.1 to 4.5 | 16,777,288 | 1.8 | 1.7 to 1.9 | 1.2 |
+| none (page cache only) | 100,000 | 100 B | 14,200,048 | 21.1 | 20.2 to 26.8 | 34,308,496 | 17.6 | 17.1 to 18.3 | 15.2 |
+| none (page cache only) | 1,023 | 65,536 B | 67,086,342 | 19.2 | 14.7 to 55.5 | 134,327,488 | 12.4 | 11.9 to 12.5 | 5.6 |
 
-At the default limits the pause in use was 40.8 ms for 100,000 small jobs (at most 41.9 ms) and 52.8 ms for 64 MiB of payload (at most 58.4 ms), against 28.3 and 33.9 ms for compact alone. The difference is the batch and its sync, the roll's file and directory syncs, and unlinking 34 MB or 134 MB of sealed segments. Encoding 100,000 small jobs costs more than encoding 1,023 large ones: the cost is per job, not per byte.
+At the default limits the pause in use was 43.3 ms for 100,000 small jobs (at most 47.4 ms) and 51.3 ms for 64 MiB of payload (at most 63.3 ms), against 29.7 and 36.4 ms for compact alone. The difference is the batch and its sync, the roll's file and directory syncs, and unlinking 34 MB or 134 MB of sealed segments. Encoding 100,000 small jobs costs more than encoding 1,023 large ones: the cost is per job, not per byte.
 
 ## B6: memory per job and per key
 
-`python3 bench/memory_bench.py`. Each case runs in a new process. Jobs are enqueued through the engine on `RealDisk` in sync mode `none`. `tracemalloc` measures the memory Python allocated from just before the first enqueue to the end, divided by the count. Peak RSS is the process's maximum resident size, so it includes the interpreter and `tracemalloc`'s own bookkeeping. The keys case enqueues 65,536 keyed jobs, leases and acks them all, so that only the window of remembered keys is left. Load average 2.8.
+`python3 bench/memory_bench.py`. Each case runs in a new process. Jobs are enqueued through the engine on `RealDisk` in sync mode `none`. `tracemalloc` measures the memory Python allocated from just before the first enqueue to the end, divided by the count. Peak RSS is the process's maximum resident size, so it includes the interpreter and `tracemalloc`'s own bookkeeping. The keys case enqueues 65,536 keyed jobs, leases and acks them all, so that only the window of remembered keys is left. Load average 3.3.
 
 Runs: 5 per row, each in a new process. Values: median run, and the range.
 
 | Case | Count | Payload | Traced bytes | Bytes per item | Range per item | Peak RSS MiB |
 |---|---|---|---|---|---|---|
-| baseline (no jobs) | 0 | 100 B | 0 | 0 | 0 to 0 | 28.0 |
-| jobs | 100,000 | 100 B | 50,299,558 | 503 | 503 to 503 | 145.2 |
+| baseline (no jobs) | 0 | 100 B | 0 | 0 | 0 to 0 | 28.1 |
+| jobs | 100,000 | 100 B | 50,299,558 | 503 | 503 to 503 | 145.3 |
 | jobs | 100,000 | 1,024 B | 142,848,016 | 1,428 | 1,428 to 1,428 | 430.1 |
 | keys | 65,536 | 100 B | 34,659,142 | 529 | 529 to 529 | 170.9 |
 
@@ -237,25 +238,25 @@ A ready job with a 100-byte payload and a 16-byte key costs about 503 bytes of P
 
 `python3 bench/server_bench.py b7`. Before each run, 100,000 jobs are enqueued in process and committed; the server then recovers them, so it holds a large heap. 64 closed-loop clients only enqueue, for 10 s after 0.5 s of warm-up, with the collector on, frozen after recovery (`gc.freeze()`), and off. The file holds every GC pass with its generation and length.
 
-Runs: 5 per row, 10 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 3 to 5. Values from the median run by jobs/s.
+Runs: 5 per row, 10 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 4 to 6. Values from the median run by jobs/s.
 
 | Kind | Engine | Sync | Clients or load | Jobs/s | Range | Records per commit p50 / max | Commits/s | Op p50 / p99 / max ms | Lease p50 / p99 ms | Job p50 / p99 / max ms | Loop outside the commit p50 / p99 / max ms | GC passes gen 0 / 1 / 2 | Longest GC pass ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| b7 | duraq | full | 64 enqueuers, gc on | 10,304 | 10,232 to 10,771 | 62 / 64 | 167 | 5.9 / 12.9 / 64.8 | - | - | 0.5 / 0.8 / 13.9 | 0 / 104 / 0 | 13.4 |
-| b7 | duraq | full | 64 enqueuers, gc freeze | 10,328 | 10,121 to 10,552 | 62 / 63 | 168 | 5.9 / 12.9 / 68.2 | - | - | 0.5 / 1.4 / 4.3 | 0 / 104 / 0 | 3.7 |
-| b7 | duraq | full | 64 enqueuers, gc off | 10,663 | 10,342 to 10,718 | 62 / 63 | 173 | 5.9 / 12.1 / 66.4 | - | - | 0.5 / 0.7 / 2.3 | 0 / 0 / 0 | 0.0 |
+| b7 | duraq | full | 64 enqueuers, gc on | 11,278 | 10,945 to 11,762 | 62 / 64 | 183 | 5.2 / 12.1 / 70.5 | - | - | 0.4 / 0.8 / 10.0 | 0 / 113 / 0 | 9.5 |
+| b7 | duraq | full | 64 enqueuers, gc freeze | 10,855 | 10,636 to 11,142 | 62 / 63 | 176 | 5.8 / 12.2 / 62.8 | - | - | 0.4 / 1.3 / 2.6 | 0 / 109 / 0 | 2.2 |
+| b7 | duraq | full | 64 enqueuers, gc off | 11,179 | 10,870 to 11,588 | 62 / 64 | 181 | 5.3 / 12.0 / 65.9 | - | - | 0.4 / 0.7 / 2.0 | 0 / 0 / 0 | 0.0 |
 
-No generation-2 pass ran inside any 10 s window. The longest pass was 13.4 ms with the collector on and 3.7 ms with it frozen (generation 0 or 1). The three ranges overlap, so this run measured no difference in throughput between the modes. None of the runs was long enough to show how often a generation-2 pass comes with a full heap.
+No generation-2 pass ran inside any 10 s window. The longest pass was 9.5 ms with the collector on and 2.2 ms with it frozen (generation 0 or 1). The three ranges overlap, so this run measured no difference in throughput between the modes. None of the runs was long enough to show how often a generation-2 pass comes with a full heap.
 
 ## B8: the cost of the simulation
 
-`python3 bench/sim_bench.py`. Seeds 0 to 199 of `tests/sim.py`, as in the SIM test, then the checker on each history. The file holds the time and counts of every seed. Load average 2.6.
+`python3 bench/sim_bench.py`. Seeds 0 to 199 of `tests/sim.py`, as in the SIM test, then the checker on each history. The file holds the time and counts of every seed. Load average 3.3.
 
 Runs: 5 of seeds 0 to 199. Values from the median run by events/s.
 
 | Seeds | Events | Server crashes | With unsynced records | Jobs | Client ops | Simulated time s | Events/s | Events/s range | Simulation s | Checker s |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 200 | 554,932 | 2,980 | 107 | 6,955 | 58,631 | 1,045 | 409,484 | 406,869 to 412,936 | 1.36 | 0.04 |
+| 200 | 554,932 | 2,980 | 107 | 6,955 | 58,631 | 1,045 | 401,223 | 400,053 to 404,997 | 1.38 | 0.05 |
 
 Events per seed: min 596, median 2,666, max 6,524.
 
@@ -263,58 +264,58 @@ An event is one call from the event heap: a server step, a client request, a rep
 
 ## B10: a plain alternative, sqlite3
 
-`python3 bench/server_bench.py b10`. The same server loop, protocol, load generators and payloads as B3, over a sqlite3 table instead of the duraq engine (`bench/sqlite_engine.py`, SQLite 3.50.4): one transaction per loop iteration, `PRAGMA fullfsync=ON`, `synchronous=FULL`, journal modes WAL and DELETE. It implements only what B3 calls: enqueue with a key, lease, ack, expiry. No nack, no dead letters, no window of completed keys. The run used the two-line change to `bench/sqlite_engine.py` that lets the M6 server loop drive it (CHANGELOG, "Unreleased"); the file records the commit before that change, `bdc50d9`.
+`python3 bench/server_bench.py b10`. The same server loop, protocol, load generators and payloads as B3, over a sqlite3 table instead of the duraq engine (`bench/sqlite_engine.py`, SQLite 3.50.4): one transaction per loop iteration, `PRAGMA fullfsync=ON`, `synchronous=FULL`, journal modes WAL and DELETE. It implements only what B3 calls: enqueue with a key, lease, ack, expiry. No nack, no dead letters, no window of completed keys. The commit it ran on holds the two-line change to `bench/sqlite_engine.py` that lets the M6 server loop drive it (CHANGELOG, "Unreleased").
 
-Runs: 5 per row, 4 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 2 to 4. Values from the median run by jobs/s.
+Runs: 5 per row, 4 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 3 to 7. Values from the median run by jobs/s.
 
 | Kind | Engine | Sync | Clients or load | Jobs/s | Range | Records per commit p50 / max | Commits/s | Op p50 / p99 / max ms | Lease p50 / p99 ms | Job p50 / p99 / max ms | Loop outside the commit p50 / p99 / max ms | GC passes gen 0 / 1 / 2 | Longest GC pass ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| closed | sqlite-wal | full | 1 client | 80 | 80 to 81 | 1 / 1 | 239 | 4.1 / 7.0 / 14.3 | 4.1 / 8.0 | - | 0.1 / 0.3 / 0.5 | 0 / 1 / 0 | 0.4 |
-| closed | sqlite-wal | full | 4 clients | 176 | 160 to 181 | 1 / 3 | 263 | 8.0 / 13.0 / 21.3 | 8.0 / 15.1 | - | 0.2 / 0.4 / 0.8 | 0 / 1 / 0 | 0.4 |
-| closed | sqlite-wal | full | 16 clients | 962 | 876 to 988 | 13 / 16 | 229 | 4.9 / 13.7 / 23.1 | 4.9 / 13.7 | - | 0.5 / 0.9 / 1.5 | 0 / 1 / 0 | 0.2 |
-| closed | sqlite-wal | full | 64 clients | 3,378 | 3,340 to 3,392 | 62 / 63 | 165 | 6.0 / 13.0 / 24.3 | 6.1 / 13.1 | - | 0.9 / 1.2 / 1.5 | 0 / 0 / 0 | 0.0 |
-| closed | sqlite-wal | full | 256 clients | 8,760 | 8,368 to 8,902 | 256 / 256 | 103 | 9.8 / 15.2 / 26.0 | 10.0 / 14.1 | - | 2.4 / 2.7 / 2.9 | 0 / 0 / 0 | 0.0 |
-| open | sqlite-wal | full | 50% (4,380 jobs/s offered, done in 4.02 s) | 4,358 | 4,357 to 4,361 | 76 / 170 | 171 | 6.0 / 15.0 / 29.3 | 5.9 / 12.2 | 19.9 / 36.9 / 45.9 | 0.8 / 1.5 / 2.2 | 0 / 1 / 0 | 0.1 |
-| open | sqlite-wal | full | 80% (7,008 jobs/s offered, done in 4.02 s) | 6,968 | 6,963 to 6,969 | 106 / 254 | 191 | 5.2 / 12.7 / 30.4 | 5.1 / 11.1 | 17.8 / 30.3 / 48.9 | 0.9 / 1.4 / 2.7 | 0 / 1 / 0 | 0.1 |
-| open | sqlite-wal | full | 95% (8,322 jobs/s offered, done in 4.03 s) | 8,268 | 8,266 to 8,275 | 150 / 246 | 165 | 6.1 / 14.4 / 21.8 | 6.0 / 12.1 | 20.9 / 32.2 / 44.4 | 1.3 / 2.3 / 2.8 | 0 / 1 / 0 | 0.1 |
-| closed | sqlite-delete | full | 1 client | 27 | 26 to 30 | 1 / 1 | 82 | 12.6 / 17.9 / 23.4 | 12.4 / 18.9 | - | 0.5 / 0.9 / 1.2 | 0 / 0 / 0 | 0.0 |
-| closed | sqlite-delete | full | 4 clients | 59 | 56 to 62 | 3 / 3 | 88 | 23.0 / 31.5 / 35.2 | 23.1 / 34.8 | - | 0.5 / 1.0 / 1.3 | 0 / 0 / 0 | 0.0 |
-| closed | sqlite-delete | full | 16 clients | 333 | 328 to 336 | 13 / 15 | 84 | 13.2 / 29.7 / 33.9 | 13.2 / 29.7 | - | 0.9 / 1.5 / 2.6 | 0 / 1 / 0 | 0.5 |
-| closed | sqlite-delete | full | 64 clients | 1,308 | 1,284 to 1,380 | 62 / 63 | 63 | 15.7 / 32.2 / 44.1 | 15.7 / 32.4 | - | 1.6 / 2.4 / 2.7 | 0 / 1 / 0 | 0.2 |
-| closed | sqlite-delete | full | 256 clients | 4,594 | 4,526 to 4,748 | 256 / 256 | 54 | 18.6 / 24.1 / 48.7 | 18.6 / 23.8 | - | 2.7 / 3.4 / 4.0 | 0 / 0 / 0 | 0.0 |
-| open | sqlite-delete | full | 50% (2,297 jobs/s offered, done in 4.06 s) | 2,266 | 2,261 to 2,267 | 99 / 124 | 71 | 15.1 / 30.2 / 36.8 | 14.9 / 30.1 | 50.0 / 78.9 / 89.4 | 1.7 / 2.3 / 2.3 | 0 / 1 / 0 | 0.2 |
-| open | sqlite-delete | full | 80% (3,676 jobs/s offered, done in 4.06 s) | 3,618 | 3,615 to 3,625 | 162 / 259 | 67 | 15.2 / 32.4 / 46.2 | 14.9 / 29.2 | 51.8 / 75.2 / 92.9 | 2.1 / 3.8 / 6.1 | 0 / 1 / 0 | 0.1 |
-| open | sqlite-delete | full | 95% (4,365 jobs/s offered, done in 4.07 s) | 4,292 | 4,285 to 4,301 | 188 / 262 | 69 | 15.0 / 29.5 / 36.3 | 14.3 / 20.2 | 50.5 / 65.6 / 90.7 | 2.2 / 4.1 / 7.7 | 0 / 1 / 0 | 0.1 |
+| closed | sqlite-wal | full | 1 client | 83 | 79 to 92 | 1 / 1 | 249 | 4.0 / 7.2 / 14.5 | 4.1 / 7.2 | - | 0.1 / 0.4 / 4.4 | 0 / 1 / 0 | 0.2 |
+| closed | sqlite-wal | full | 4 clients | 187 | 186 to 191 | 2 / 2 | 280 | 7.4 / 13.3 / 25.0 | 7.8 / 18.0 | - | 0.2 / 0.4 / 0.7 | 0 / 1 / 0 | 0.3 |
+| closed | sqlite-wal | full | 16 clients | 874 | 810 to 928 | 13 / 16 | 215 | 5.0 / 13.2 / 20.2 | 5.1 / 13.2 | - | 0.5 / 1.2 / 6.1 | 0 / 1 / 0 | 0.4 |
+| closed | sqlite-wal | full | 64 clients | 3,380 | 3,350 to 3,386 | 62 / 64 | 165 | 5.9 / 13.3 / 30.1 | 6.0 / 13.1 | - | 0.8 / 1.6 / 2.7 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-wal | full | 256 clients | 8,708 | 8,382 to 8,903 | 256 / 256 | 102 | 9.8 / 16.1 / 32.1 | 9.9 / 16.3 | - | 2.1 / 2.8 / 2.8 | 0 / 0 / 0 | 0.0 |
+| open | sqlite-wal | full | 50% (4,354 jobs/s offered, done in 4.02 s) | 4,330 | 4,325 to 4,332 | 74 / 124 | 174 | 6.0 / 13.6 / 22.7 | 5.8 / 12.0 | 19.7 / 33.5 / 41.6 | 0.8 / 1.2 / 1.5 | 0 / 1 / 0 | 0.2 |
+| open | sqlite-wal | full | 80% (6,966 jobs/s offered, done in 4.02 s) | 6,926 | 6,920 to 6,931 | 120 / 224 | 173 | 6.0 / 13.1 / 25.1 | 5.9 / 12.0 | 19.8 / 30.0 / 43.2 | 1.1 / 1.8 / 2.2 | 0 / 1 / 0 | 0.1 |
+| open | sqlite-wal | full | 95% (8,273 jobs/s offered, done in 4.03 s) | 8,218 | 8,203 to 8,236 | 150 / 279 | 163 | 6.2 / 13.7 / 22.0 | 6.1 / 12.0 | 21.1 / 32.0 / 40.5 | 1.3 / 2.3 / 2.7 | 0 / 1 / 0 | 0.1 |
+| closed | sqlite-delete | full | 1 client | 26 | 25 to 26 | 1 / 1 | 76 | 12.9 / 20.3 / 24.1 | 12.9 / 23.7 | - | 0.5 / 3.4 / 6.5 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-delete | full | 4 clients | 52 | 46 to 53 | 3 / 3 | 77 | 25.8 / 35.9 / 38.2 | 25.8 / 31.9 | - | 0.6 / 1.5 / 3.9 | 0 / 0 / 0 | 0.0 |
+| closed | sqlite-delete | full | 16 clients | 264 | 254 to 272 | 10 / 14 | 78 | 21.9 / 35.3 / 37.1 | 21.9 / 35.3 | - | 0.8 / 2.1 / 4.4 | 0 / 1 / 0 | 0.4 |
+| closed | sqlite-delete | full | 64 clients | 1,398 | 1,372 to 1,416 | 62 / 63 | 68 | 14.8 / 31.6 / 41.7 | 15.0 / 31.8 | - | 1.4 / 3.6 / 6.6 | 0 / 1 / 0 | 0.2 |
+| closed | sqlite-delete | full | 256 clients | 4,576 | 4,499 to 4,597 | 256 / 256 | 54 | 18.6 / 26.1 / 46.4 | 19.0 / 26.1 | - | 2.7 / 6.0 / 6.5 | 0 / 0 / 0 | 0.0 |
+| open | sqlite-delete | full | 50% (2,288 jobs/s offered, done in 4.06 s) | 2,251 | 2,240 to 2,258 | 102 / 135 | 68 | 15.3 / 31.3 / 39.2 | 15.0 / 30.6 | 51.6 / 80.8 / 92.5 | 1.7 / 3.5 / 5.1 | 0 / 1 / 0 | 0.2 |
+| open | sqlite-delete | full | 80% (3,660 jobs/s offered, done in 4.07 s) | 3,601 | 3,599 to 3,610 | 158 / 224 | 68 | 15.1 / 31.6 / 43.7 | 14.6 / 28.9 | 51.1 / 69.8 / 100.9 | 2.0 / 4.9 / 6.2 | 0 / 1 / 0 | 0.1 |
+| open | sqlite-delete | full | 95% (4,347 jobs/s offered, done in 4.08 s) | 4,274 | 4,262 to 4,280 | 200 / 252 | 65 | 16.0 / 31.6 / 39.1 | 15.2 / 24.0 | 53.4 / 68.9 / 89.4 | 2.5 / 4.5 / 6.9 | 0 / 1 / 0 | 0.1 |
 
-sqlite3 in WAL mode with full syncs matched duraq with one client (80 against 82 jobs per second in B3; the ranges touch at 81) and reached about 91% of it with 256 clients (8,760 against 9,580; the ranges do not overlap). DELETE mode did 27 and 4,594. With one client both make one `F_FULLFSYNC` per job step, about 240 per second, and with many clients both batch. What duraq has that this table does not show: nack, backoff, dead letters, the key window, replication, and a log format whose recovery is tested at every disk operation.
+sqlite3 in WAL mode with full syncs matched duraq with one client (83 against 81 jobs per second in B3; the ranges overlap) and reached about 92% of it with 256 clients (8,708 against 9,501; the ranges do not overlap). DELETE mode did 26 and 4,576. With one client both make one `F_FULLFSYNC` per job step, about 240 to 250 per second, and with many clients both batch. What duraq has that this table does not show: nack, backoff, dead letters, the key window, replication, and a log format whose recovery is tested at every disk operation.
 
 ## B12: the cost of a follower
 
 `python3 bench/server_bench.py b12`. B3 in mode `full`, run twice: the leader alone (rows "duraq"), and the leader with a follower (rows "follower"), which is a second process, `python -m duraq serve --follow`, on loopback. **Both nodes share one machine and one drive**, so each job step waits for two `F_FULLFSYNC` calls on the same drive, one after the other: the leader sends a batch after its own sync. Two machines with their own drives were not measured. Each run starts when the follower is in sync. The timers are the leader's.
 
-Runs: 5 per row, 4 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 3 to 5. Values from the median run by jobs/s.
+Runs: 5 per row, 4 s each after 0.5 s of warm-up. Load average (1 min) when the runs started: 3 to 6. Values from the median run by jobs/s.
 
 | Kind | Engine | Sync | Clients or load | Jobs/s | Range | Records per commit p50 / max | Commits/s | Op p50 / p99 / max ms | Lease p50 / p99 ms | Job p50 / p99 / max ms | Loop outside the commit p50 / p99 / max ms | GC passes gen 0 / 1 / 2 | Longest GC pass ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| closed | duraq | full | 1 client | 80 | 76 to 81 | 1 / 1 | 239 | 4.0 / 8.0 / 12.9 | 4.0 / 8.0 | - | 0.1 / 0.1 / 0.4 | 0 / 1 / 0 | 0.2 |
-| closed | duraq | full | 4 clients | 160 | 153 to 167 | 2 / 3 | 239 | 8.0 / 13.8 / 17.1 | 8.0 / 13.3 | - | 0.1 / 0.2 / 0.3 | 0 / 1 / 0 | 0.1 |
-| closed | duraq | full | 16 clients | 930 | 890 to 1,010 | 13 / 15 | 227 | 4.4 / 12.1 / 19.1 | 4.5 / 12.2 | - | 0.2 / 0.4 / 0.7 | 0 / 3 / 0 | 0.1 |
-| closed | duraq | full | 64 clients | 3,824 | 3,590 to 3,945 | 61 / 64 | 187 | 5.1 / 11.7 / 19.0 | 5.1 / 11.7 | - | 0.3 / 0.9 / 1.5 | 0 / 8 / 0 | 0.1 |
-| closed | duraq | full | 256 clients | 10,165 | 9,916 to 10,231 | 256 / 256 | 119 | 8.1 / 12.7 / 25.3 | 8.1 / 14.3 | - | 1.1 / 1.4 / 2.2 | 0 / 22 / 0 | 1.2 |
-| open | duraq | full | 50% (5,082 jobs/s offered, done in 4.02 s) | 5,059 | 5,057 to 5,066 | 76 / 132 | 198 | 5.2 / 11.6 / 20.2 | 5.1 / 11.0 | 17.5 / 29.8 / 37.3 | 0.4 / 1.0 / 2.1 | 0 / 11 / 0 | 0.2 |
-| open | duraq | full | 80% (8,132 jobs/s offered, done in 4.02 s) | 8,086 | 8,075 to 8,105 | 120 / 200 | 212 | 5.1 / 11.4 / 17.6 | 5.0 / 10.3 | 17.0 / 26.3 / 35.8 | 0.5 / 0.8 / 1.5 | 0 / 18 / 0 | 1.0 |
-| open | duraq | full | 95% (9,657 jobs/s offered, done in 4.02 s) | 9,612 | 9,607 to 9,627 | 127 / 276 | 225 | 5.0 / 11.9 / 18.6 | 4.8 / 10.9 | 15.6 / 27.1 / 44.7 | 0.6 / 1.0 / 1.7 | 0 / 21 / 0 | 1.0 |
-| closed | follower | full | 1 client | 44 | 42 to 44 | 1 / 1 | 131 | 7.9 / 12.5 / 15.4 | 7.9 / 12.2 | - | 0.1 / 0.2 / 0.5 | 0 / 1 / 0 | 0.2 |
-| closed | follower | full | 4 clients | 54 | 53 to 56 | 1 / 3 | 151 | 25.2 / 36.8 / 44.0 | 25.2 / 32.4 | - | 0.1 / 0.2 / 0.6 | 0 / 1 / 0 | 0.2 |
-| closed | follower | full | 16 clients | 181 | 166 to 191 | 4 / 8 | 139 | 28.9 / 45.7 / 50.9 | 28.8 / 43.0 | - | 0.2 / 0.5 / 0.6 | 0 / 1 / 0 | 0.2 |
-| closed | follower | full | 64 clients | 955 | 880 to 974 | 3 / 60 | 143 | 21.8 / 35.6 / 41.8 | 21.5 / 35.7 | - | 0.2 / 1.1 / 1.2 | 0 / 2 / 0 | 0.1 |
-| closed | follower | full | 256 clients | 4,158 | 4,016 to 4,336 | 94 / 185 | 135 | 21.0 / 31.1 / 40.7 | 20.9 / 32.3 | - | 0.5 / 1.2 / 1.7 | 0 / 9 / 0 | 0.2 |
-| open | follower | full | 50% (2,079 jobs/s offered, done in 4.08 s) | 2,046 | 2,037 to 2,051 | 45 / 76 | 137 | 22.2 / 34.1 / 43.8 | 21.4 / 32.3 | 68.7 / 88.1 / 97.7 | 0.7 / 1.1 / 1.3 | 0 / 5 / 0 | 0.2 |
-| open | follower | full | 80% (3,326 jobs/s offered, done in 4.05 s) | 3,275 | 3,267 to 3,282 | 70 / 125 | 141 | 22.0 / 33.2 / 41.2 | 21.1 / 31.7 | 67.2 / 85.8 / 103.6 | 0.9 / 1.5 / 1.7 | 0 / 8 / 0 | 0.2 |
-| open | follower | full | 95% (3,950 jobs/s offered, done in 4.06 s) | 3,894 | 3,889 to 3,904 | 80 / 128 | 146 | 21.1 / 32.8 / 40.0 | 20.8 / 31.0 | 64.9 / 85.2 / 98.2 | 0.4 / 0.6 / 1.1 | 0 / 9 / 0 | 0.1 |
+| closed | duraq | full | 1 client | 87 | 81 to 88 | 1 / 1 | 262 | 3.9 / 6.9 / 14.3 | 3.9 / 6.9 | - | 0.1 / 0.2 / 0.6 | 0 / 1 / 0 | 0.2 |
+| closed | duraq | full | 4 clients | 175 | 160 to 190 | 2 / 3 | 262 | 8.0 / 14.1 / 23.9 | 8.0 / 14.2 | - | 0.1 / 0.3 / 2.1 | 0 / 1 / 0 | 0.4 |
+| closed | duraq | full | 16 clients | 922 | 920 to 1,076 | 13 / 15 | 216 | 4.8 / 12.9 / 20.0 | 4.9 / 13.0 | - | 0.3 / 0.5 / 0.8 | 0 / 2 / 0 | 0.1 |
+| closed | duraq | full | 64 clients | 3,546 | 3,494 to 3,771 | 62 / 63 | 174 | 5.8 / 13.3 / 28.9 | 5.8 / 14.0 | - | 0.5 / 1.3 / 6.1 | 0 / 7 / 0 | 0.1 |
+| closed | duraq | full | 256 clients | 9,614 | 8,762 to 9,704 | 256 / 256 | 113 | 8.8 / 14.9 / 28.1 | 8.8 / 16.1 | - | 1.2 / 1.9 / 3.4 | 0 / 20 / 0 | 1.1 |
+| open | duraq | full | 50% (4,807 jobs/s offered, done in 4.02 s) | 4,784 | 4,783 to 4,786 | 75 / 175 | 187 | 5.4 / 12.8 / 30.5 | 5.1 / 12.0 | 18.2 / 33.1 / 45.1 | 0.5 / 1.0 / 13.3 | 0 / 11 / 0 | 0.3 |
+| open | duraq | full | 80% (7,691 jobs/s offered, done in 4.01 s) | 7,657 | 7,616 to 7,676 | 87 / 196 | 256 | 4.4 / 10.3 / 21.0 | 4.0 / 9.9 | 13.4 / 24.6 / 31.8 | 0.4 / 1.3 / 1.9 | 0 / 17 / 0 | 0.8 |
+| open | duraq | full | 95% (9,134 jobs/s offered, done in 4.02 s) | 9,086 | 9,069 to 9,090 | 139 / 222 | 194 | 5.2 / 11.7 / 18.3 | 5.1 / 10.4 | 17.7 / 26.6 / 35.1 | 0.6 / 0.9 / 1.6 | 0 / 20 / 0 | 0.9 |
+| closed | follower | full | 1 client | 44 | 40 to 46 | 1 / 1 | 130 | 8.0 / 13.8 / 18.1 | 7.9 / 13.9 | - | 0.1 / 0.2 / 0.6 | 0 / 1 / 0 | 0.5 |
+| closed | follower | full | 4 clients | 55 | 46 to 56 | 1 / 2 | 149 | 25.1 / 37.1 / 41.5 | 25.0 / 35.8 | - | 0.1 / 0.3 / 2.2 | 0 / 1 / 0 | 0.5 |
+| closed | follower | full | 16 clients | 179 | 170 to 198 | 4 / 8 | 138 | 29.9 / 40.7 / 45.8 | 29.8 / 42.4 | - | 0.2 / 0.5 / 1.6 | 0 / 1 / 0 | 0.1 |
+| closed | follower | full | 64 clients | 934 | 864 to 1,040 | 2 / 61 | 139 | 22.1 / 33.4 / 43.5 | 22.2 / 33.3 | - | 0.3 / 1.3 / 1.8 | 0 / 2 / 0 | 0.1 |
+| closed | follower | full | 256 clients | 4,132 | 3,761 to 4,209 | 57 / 228 | 127 | 22.0 / 31.4 / 42.0 | 21.8 / 32.7 | - | 0.5 / 1.5 / 2.6 | 0 / 9 / 0 | 0.1 |
+| open | follower | full | 50% (2,066 jobs/s offered, done in 4.07 s) | 2,030 | 2,028 to 2,031 | 48 / 103 | 128 | 24.0 / 36.6 / 88.3 | 23.3 / 33.7 | 73.8 / 103.4 / 132.0 | 0.7 / 1.2 / 1.4 | 0 / 5 / 0 | 0.3 |
+| open | follower | full | 80% (3,306 jobs/s offered, done in 4.07 s) | 3,254 | 3,252 to 3,266 | 77 / 116 | 127 | 24.1 / 36.7 / 46.3 | 23.7 / 34.2 | 74.6 / 99.1 / 113.8 | 0.6 / 1.2 / 1.7 | 0 / 8 / 0 | 0.1 |
+| open | follower | full | 95% (3,925 jobs/s offered, done in 4.07 s) | 3,859 | 3,856 to 3,866 | 87 / 137 | 134 | 23.8 / 36.9 / 46.9 | 23.0 / 34.5 | 72.2 / 96.6 / 110.7 | 0.6 / 1.2 / 1.4 | 0 / 9 / 0 | 0.2 |
 
-- One client: 80 jobs per second alone, 44 with the follower; a request took 4.0 ms alone and 7.9 ms with it at the median. That is the second sync on the same drive.
-- Few clients batch poorly with a follower: at 4 and 16 clients the leader committed a median of 1 to 4 records at a time, requests waited 25 to 29 ms at the median, and the pair did 54 and 181 jobs per second against 160 and 930 alone.
-- Many clients batch again: 955 jobs per second at 64 clients (3,824 alone) and 4,158 at 256 (10,165 alone), with a median request of 21 to 22 ms.
-- Records per commit with the follower vary a lot from commit to commit: at 64 clients the median was 3 and the largest 60.
-- Open loop at 50%, 80% and 95% of the best closed-loop rate with the follower (2,079 to 3,950 jobs per second offered): every job finished, 65 to 69 ms at the median from arrival to ack, and 85 to 88 ms at p99.
+- One client: 87 jobs per second alone, 44 with the follower; a request took 3.9 ms alone and 8.0 ms with it at the median. That is the second sync on the same drive.
+- Few clients batch poorly with a follower: at 4 and 16 clients the leader committed a median of 1 to 4 records at a time, requests waited 25 to 30 ms at the median, and the pair did 55 and 179 jobs per second against 175 and 922 alone.
+- Many clients batch again: 934 jobs per second at 64 clients (3,546 alone) and 4,132 at 256 (9,614 alone), with a median request of 22 ms.
+- Records per commit with the follower vary a lot from commit to commit: at 64 clients the median was 2 and the largest 61.
+- Open loop at 50%, 80% and 95% of the best closed-loop rate with the follower (2,066 to 3,925 jobs per second offered): every job finished, 72 to 75 ms at the median from arrival to ack, and 97 to 103 ms at p99.

@@ -13,7 +13,7 @@ duraq is a durable job queue in Python, standard library only, that owns its sto
 | One lease at a time, fencing, at-least-once, backoff, idempotent enqueue | Seeded simulation of clients, network, crashes and the real server loop, judged by a history checker ([SIM](docs/TESTING.md#sim-the-seeded-simulation)) | 200 seeds, 2,980 server crashes, 0 rules broken |
 | With a follower, a reply means both disks hold its records; a follower promoted by the rule below loses no acknowledged write | Two-node simulation with failover and promote ([SIM2](docs/TESTING.md#sim2-two-nodes-failover-and-promote)) | 10,000 seeds, 49,555 failovers, 1,895,435 replies checked against the other disk, 0 failed |
 | Recovery and retries work on real files and sockets (process crash only) | SIGKILL of the real server ([KILL](docs/TESTING.md#kill-the-real-server-killed-with-sigkill), [KILL2](docs/TESTING.md#kill2-a-leader-and-a-follower-process-killed-with-sigkill)) | KILL: 1,000 SIGKILLs, 0 rules broken. KILL2: 500 SIGKILLs and 125 failovers, 0 failed |
-| The queue behaves under faults, judged from outside | [queue-chaos](https://github.com/biplabku/queue-chaos), someone else's harness, in CI ([results](chaos/results/README.md)) | 21 of 21 runs clean (M5 code; not rerun on M6) |
+| The queue behaves under faults, judged from outside | [queue-chaos](https://github.com/biplabku/queue-chaos), someone else's harness, in CI ([results](chaos/results/README.md)) | 21 of 21 runs clean on the final code |
 | The tests can fail | [Bug zoo](docs/TESTING.md#the-bug-zoo): bugs planted in copies of the source | 35 planted bugs, all 35 caught |
 
 **Not shown:** anything about real power loss (only the simulated model), or about two machines (both nodes of every test ran on one machine and one drive).
@@ -110,7 +110,7 @@ The write path of one loop iteration:
 | The follower is down, cut off, or has not acked for 3 s | The paired leader holds every reply that writes, so clients time out (`Unknown`) until the follower is back or the operator promotes the leader to reply alone. A `lease` is answered at once with no job, so jobs do not use up their attempts unseen. A request that writes nothing is answered while nothing new was written since the follower's last ack; after a restart of the leader it waits for the follower |
 | After a failover | The promoted node holds every record whose reply was sent, if the operator keeps the epoch rule of step 3 below |
 
-Delivery is at least once, with no ordering. A `lease` whose reply was lost uses up one attempt, and an enqueue without a key can make a second job on retry. A lease starts when it is granted, before its reply is sent: the reply waits for the commit, on a paired leader also for the follower's sync, and at worst for a compaction pause (about 41 to 53 ms at the default limits, B5). Choose `lease_ms` well above that.
+Delivery is at least once, with no ordering. A `lease` whose reply was lost uses up one attempt, and an enqueue without a key can make a second job on retry. A lease starts when it is granted, before its reply is sent: the reply waits for the commit, on a paired leader also for the follower's sync, and at worst for a compaction pause (medians of 43 and 51 ms at the default limits, at most 63 ms, B5). Choose `lease_ms` well above that.
 
 ### Failover by hand
 
@@ -137,26 +137,26 @@ Every method, with its full output, is in [docs/TESTING.md](docs/TESTING.md). Th
 
 **Two-node simulation (SIM2) and KILL2.** SIM with a leader and a follower, each on its own simulated disk, crashes of either, partitions of their link, and an operator that fails over with `promote`. Besides H1 to H9 it checks at every reply that the other disk holds the reply's records, and at every promote that no answered record is missing. Result: 10,000 seeds, 49,555 failovers, 1,895,435 replies checked, 0 failed (`PYTHONPATH=.:tests python3 tests/sim2.py 0 10000`, 119 s). KILL2 does the same with a leader and a follower process and failover by `promote`: 500 SIGKILLs (238 of them to the follower) and 125 failovers in 10 rounds, 0 failed, and both directories ended with the same state (`PYTHONPATH=.:tests python3 tests/kill2.py 10 50`, 8 minutes).
 
-**The outside checker: queue-chaos.** [queue-chaos](https://github.com/biplabku/queue-chaos) is a fault-injection harness written by someone else; it judges a queue only from the timeline its workers print. A CI workflow runs it in Docker on 7 faults (none, kill, term, pause, broker restart, partition, mix) with 3 seeds each. Result: 21 of 21 runs clean in [run 48225927357](chaos/results/README.md) on the M5 code; it has not run on the M6 code. It cannot see a missing sync, and with planted bugs it missed a dropped idempotency key and a recovery that forgets acks, which the table in [TESTING.md](docs/TESTING.md#the-outside-checker-queue-chaos) shows.
+**The outside checker: queue-chaos.** [queue-chaos](https://github.com/biplabku/queue-chaos) is a fault-injection harness written by someone else; it judges a queue only from the timeline its workers print. A CI workflow runs it in Docker on 7 faults (none, kill, term, pause, broker restart, partition, mix) with 3 seeds each. Result: 21 of 21 runs clean in [run 48282859613](chaos/results/README.md) on the final code commit f550f08, as in the first run, 48225927357, on the M5 code. It cannot see a missing sync, and with planted bugs it missed a dropped idempotency key and a recovery that forgets acks, which the table in [TESTING.md](docs/TESTING.md#the-outside-checker-queue-chaos) shows.
 
 **Bug zoo.** Each entry is an exact text replacement applied to a copy of the source; its named test must fail with the expected message, and pass on an unchanged copy. Result: 35 planted bugs (Z0 to Z34), all 35 caught, in 34 s. `python3 tests/zoo.py`; the full table is in [TESTING.md](docs/TESTING.md#the-bug-zoo).
 
 ## Performance
 
-One laptop (`Mac17,13`, Apple silicon, macOS 27.2.1, internal SSD, on AC power), Python 3.14.0, a 1-minute load average of 2 to 5 when each run started; every row is the median of 5 runs. Both nodes of B12 share one machine and one drive, so each step waits for two syncs on that drive, one after the other. Full tables, methods and commands: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+One laptop (`Mac17,13`, Apple silicon, macOS 27.2.1, internal SSD, on battery power), Python 3.14.0, the final code commit f550f08, a 1-minute load average of 3 to 7 when each run started; every row is the median of 5 runs. Both nodes of B12 share one machine and one drive, so each step waits for two syncs on that drive, one after the other. Full tables, methods and commands: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 | Measure (benchmark) | Result |
 |---|---|
-| One client, one request at a time: jobs per second (enqueue, lease, ack) (B3) | 82, at 245 syncs per second; median request 4.0 ms |
-| 256 clients: jobs per second, records per sync (B3) | 9,580; a median of 256 records per sync |
-| The same, with a follower on the same drive (B12) | 44 with one client; 4,158 with 256 clients |
-| sqlite3 in WAL mode with full syncs, same server loop (B10) | 80 with one client; 8,760 with 256 clients |
-| Recovery of 1,000,000 jobs: whole log, and after compaction (B4) | 2.5 s for 189 MB of log; 0.09 s from an 11.6 MB snapshot |
-| Snapshot pause at the default limits (B5) | 40.8 ms for 100,000 jobs; 52.8 ms for 64 MiB of payload |
+| One client, one request at a time: jobs per second (enqueue, lease, ack) (B3) | 81, at 242 syncs per second; median request 4.0 ms |
+| 256 clients: jobs per second, records per sync (B3) | 9,501; a median of 256 records per sync |
+| The same, with a follower on the same drive (B12) | 44 with one client; 4,132 with 256 clients |
+| sqlite3 in WAL mode with full syncs, same server loop (B10) | 83 with one client; 8,708 with 256 clients |
+| Recovery of 1,000,000 jobs: whole log, and after compaction (B4) | 2.6 s for 189 MB of log; 0.09 s from an 11.6 MB snapshot |
+| Snapshot pause at the default limits (B5) | 43.3 ms for 100,000 jobs; 51.3 ms for 64 MiB of payload |
 | Memory per ready job (100-byte payload) and per remembered key (B6) | 503 bytes; 529 bytes |
-| Simulation speed (B8) | 409,484 events per second |
+| Simulation speed (B8) | 401,223 events per second |
 
-Each job step waits for one `F_FULLFSYNC`, about 3.1 ms on this drive (B0, on Python 3.15.2), and with the round trip a request takes about 4 ms (B3), so a client that does not pipeline cannot pass about 80 jobs per second; with many clients, group commit fills each sync. The commands: `python3 bench/server_bench.py b3` (also `b7`, `b10`, `b12`), `python3 bench/recovery_bench.py`, `python3 bench/snapshot_bench.py`, `python3 bench/memory_bench.py`, `python3 bench/sim_bench.py`; each writes a result file to `bench/results/`, and `--table FILE` prints its table.
+Each job step waits for one `F_FULLFSYNC`, about 3.1 ms on this drive (B0, on Python 3.15.2 and AC power), and with the round trip a request takes about 4 ms (B3), so a client that does not pipeline cannot pass about 90 jobs per second (81 in B3, 87 in B12 without a follower); with many clients, group commit fills each sync. The commands: `python3 bench/server_bench.py b3` (also `b7`, `b10`, `b12`), `python3 bench/recovery_bench.py`, `python3 bench/snapshot_bench.py`, `python3 bench/memory_bench.py`, `python3 bench/sim_bench.py`; each writes a result file to `bench/results/`, and `--table FILE` prints its table.
 
 ## Limits
 
@@ -164,7 +164,7 @@ Each job step waits for one `F_FULLFSYNC`, about 3.1 ms on this drive (B0, on Py
 - **Split brain is possible.** Nothing stops two nodes from serving clients at once. If the old leader still runs after a failover and was paired, it acknowledges no write but still answers requests that write nothing from its old state; if it was promoted to reply alone, both nodes acknowledge writes. The epoch check sees this only when the two nodes talk again (exit 3 for the stale leader, or `DIVERGED` and exit 4 for the follower), and there is no tool to merge two logs. Promoting both nodes from the same epoch is reported only when the follower's last batch can still be compared; otherwise its writes of that epoch are lost silently.
 - **No authentication and no TLS**, also not between leader and follower. The server binds 127.0.0.1 unless `--host` says otherwise. Any client that reaches the port can send the follower's frames: one frame can stop the leader (a higher epoch), or a client can pose as the follower, so that replies are released before a second disk holds their records.
 - **Memory and size.** Every live job is in memory: by default at most 100,000 jobs and 64 MiB of payloads and keys, a payload of at most 64 KiB and a key of at most 64 bytes.
-- **Python speed and one thread.** Nothing is served during a sync or a compaction pause (about 41 ms for 100,000 jobs, B5). The server loop tops out at about 18,000 jobs per second with no sync at all (B3, mode `none`).
+- **Python speed and one thread.** Nothing is served during a sync or a compaction pause (about 43 ms for 100,000 jobs, B5). The server loop tops out at about 18,000 jobs per second with no sync at all (B3, mode `none`).
 - **Not tested on real power loss**, only on the simulated model; the durable sync is checked on macOS (`F_FULLFSYNC`), and Linux uses `os.fsync`. **Not tested on two machines.**
 - **macOS and Linux only** (`fcntl`). A second `serve --follow` toward the same leader is refused while the first follower acks.
 

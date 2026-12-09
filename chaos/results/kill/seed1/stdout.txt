@@ -1,1 +1,1 @@
-duraq-kill-seed1-1796789525: jobs=600 faults=3 completed_once=600 lost=0 dup_complete=0 dup_unexplained=0 concurrent=0 lease_overlap=0 redelivered=8 worker_exits=0 recov_p50_ms=11231 recov_max_ms=11231
+duraq-kill-seed1-1796812921: jobs=600 faults=3 completed_once=600 lost=0 dup_complete=0 dup_unexplained=0 concurrent=0 lease_overlap=0 redelivered=8 worker_exits=0 recov_p50_ms=11231 recov_max_ms=11231

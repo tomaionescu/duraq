@@ -175,7 +175,7 @@ That is 500 SIGKILLs, 238 of them to the follower, and 125 failovers by `promote
 
 What it judges, per job: `lost` (never completed), `concurrent` (two runs overlapped while no worker was frozen past its lease), and `dup_unexplained` (completed twice with no kill, pause, restart or partition to explain it). `dup_complete`, `lease_overlap` and `redelivered` are reported and allowed. The harness's own exit code covers only `lost` and `concurrent`, so `chaos/summary.py` also fails a run with `dup_unexplained` above zero, a fault that was not injected, or a failed enqueue.
 
-**Results in CI.** [`.github/workflows/chaos.yml`](../.github/workflows/chaos.yml) runs none, kill, term, pause, broker-restart, partition and mix with seeds 1 to 3 on Ubuntu, with the harness's study settings (`--rate 20 --faults 3 --workers 3 --concurrency 4 --stuck-ms 10000 --pause-s 15 --partition-s 15 --fault-window 30 --drain 60`). The outputs of its run 48225927357 (2026-12-09, commit 0172941, the M5 code) are committed unedited under [`chaos/results/`](../chaos/results/README.md): **none of the 21 runs was bad**, with no lost, concurrent or unexplained duplicate job, no missed fault and no failed enqueue. The workflow runs on a push that changes `chaos/` or by hand, so it has not run on the M6 code.
+**Results in CI.** [`.github/workflows/chaos.yml`](../.github/workflows/chaos.yml) runs none, kill, term, pause, broker-restart, partition and mix with seeds 1 to 3 on Ubuntu, with the harness's study settings (`--rate 20 --faults 3 --workers 3 --concurrency 4 --stuck-ms 10000 --pause-s 15 --partition-s 15 --fault-window 30 --drain 60`). The outputs of its run 48282859613 (2026-12-09, the final code commit f550f08) are committed unedited under [`chaos/results/`](../chaos/results/README.md): **none of the 21 runs was bad**, with no lost, concurrent or unexplained duplicate job, no missed fault and no failed enqueue. Its first run, 48225927357 on the M5 commit 0172941, had the same verdict; the counts of allowed duplicates and redeliveries differ from run to run. The workflow runs on a push that changes `chaos/` or by hand.
 
 **What it cannot judge here** ([DESIGN.md section 12](../DESIGN.md#12-the-outside-checker-queue-chaos)):
 
@@ -273,4 +273,4 @@ Beyond the zoo, one-line breaks were planted by hand during development, and eac
 - Two machines: KILL2 and B12 run both nodes on one machine and one drive.
 - A partition between the clients and the leader in SIM2 (only the link between the nodes is cut); a split brain in which the old leader keeps serving clients after a failover (an operator rule, not a mechanism).
 - A drive that lies about flushes, misdirected writes, and damage that keeps a valid CRC-32 (out of the model).
-- Python 3.15 runs only in CI; the outside checker has not run on the M6 code.
+- The suite on Python 3.15: the results here are CI's only (B0 to B2 ran on 3.15.2 locally).
