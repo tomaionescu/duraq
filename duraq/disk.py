@@ -19,6 +19,7 @@ class Disk(Protocol):
     def rename(self, old: str, new: str) -> None: ...
 
 
+
 class RealDisk:
     """Files in one directory. sync is "full", "fsync" or "none".
 

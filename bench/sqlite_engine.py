@@ -7,6 +7,7 @@ A key is kept only while its job is live; there is no window of completed keys.
 """
 
 import sqlite3
+import types
 
 
 class _Gates:
@@ -29,6 +30,7 @@ class SqliteEngine:
                         " state INTEGER, attempts INTEGER, time_ms INTEGER)")
         self.db.execute("CREATE INDEX IF NOT EXISTS by_time ON jobs (state, time_ms)")
         self.wal = _Gates()
+        self.state = types.SimpleNamespace(paired=False)  # the server reads it; sqlite has no follower
         self.db.execute("BEGIN")
 
     def _wrote(self, size: int) -> None:

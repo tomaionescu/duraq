@@ -1,10 +1,12 @@
 """Recovery cases that crash states and single bit flips do not produce, and the steps of DESIGN.md 7.1."""
 
+import struct
+
 import pytest
 
 from crashenum import read_log
 from duraq.recovery import compact, recover
-from duraq.state import State
+from duraq.state import R_ACK, State
 from duraq.wal import MAX_BODY, RECORD_HEADER, Corruption, encode_batch, encode_header, seg_name
 from simdisk import Crash, SimDisk
 
@@ -21,6 +23,14 @@ def test_gap_in_lsns_is_corruption():
     with pytest.raises(Corruption) as e:
         read_log(disk)
     assert e.value.offset == len(first)
+
+
+def test_errors_name_what_is_missing_and_the_state_by_name():
+    """The message is all an operator gets: no byte 0 for a record, no snapshot that does not exist, no state number."""
+    with pytest.raises(Corruption, match=r"^seg-0+5\.log at byte 0: gap: no snapshot or segment holds LSN 1$"):
+        read_log(SimDisk({seg_name(5): encode_header(5)}))
+    with pytest.raises(Corruption, match=r"^record 2: job 7 is not LEASED$"):
+        State().apply(2, R_ACK, struct.pack("<Q", 7))  # a job that does not exist
 
 
 def test_header_for_another_lsn_is_corruption():

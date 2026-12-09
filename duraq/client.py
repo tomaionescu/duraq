@@ -24,8 +24,13 @@ class Unknown(Exception):
     replies holds the replies to the calls before it in a pipeline, which did arrive."""
 
     def __init__(self, op: str, args: tuple, replies: list) -> None:
-        super().__init__(f"no reply to {op}; it may or may not have run")
-        self.op, self.args, self.replies = op, args, replies
+        self.op, self.args, self.replies = op, args, replies  # args replaces BaseException.args: hence the two below
+
+    def __str__(self) -> str:
+        return f"no reply to {self.op}; it may or may not have run"
+
+    def __reduce__(self):  # for pickle, as a process pool sends a worker's exception back
+        return Unknown, (self.op, self.args, self.replies)
 
 
 class Client:
@@ -84,8 +89,8 @@ class Client:
         return self.call("enqueue", payload, key.encode())
 
     def lease(self, n: int = 1, lease_ms: int = 30_000) -> tuple[str, object]:
-        """Value: a list of (job_id, attempt, deadline on the server's clock, payload). The lease starts before the
-        reply is sent: a worker has lease_ms minus the time the reply took (one commit, and a compaction at worst)."""
+        """Value: a list of (job_id, attempt, deadline on the server's clock, payload). The lease starts at the grant:
+        a worker has lease_ms minus the reply's delay (a commit, a compaction at worst, and the follower's sync)."""
         return self.call("lease", n, lease_ms)
 
     def ack(self, job_id: int, attempt: int) -> tuple[str, object]:

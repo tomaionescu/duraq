@@ -11,6 +11,6 @@ def test_kill_cycles(tmp_path):
     print(f"\nKILL (process crash only): 20 cycles, {dict(run.counts)}")
     assert not bad, bad[:5]
     # The kills must hit a busy server: enqueues that ran but lost their reply to a kill, acks answered STALE after
-    # their lease ended, jobs, and a compaction. The job count falls with load: 199 to 1,018 per round in 50 rounds.
+    # their lease ended, jobs, and a compaction. The job count falls with load: 199 to 1,131 per round in runs of 50 rounds.
     assert run.counts["lost_replies"] and run.counts["stale_acks"] and run.counts["jobs"] > 50, dict(run.counts)
     assert any(name.startswith("snap-") for name in os.listdir(tmp_path)), "no compaction ran"

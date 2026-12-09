@@ -10,6 +10,7 @@ the leader repeats its welcome every BEAT_MS, so a follower that hears nothing f
 """
 
 import struct
+import sys
 from typing import Callable
 
 from duraq import protocol
@@ -76,24 +77,26 @@ def attach(server, conn, hello: dict) -> None:
     engine = server.engine
     wal, state = engine.wal, engine.state
     epoch, lsn, first, crc = (hello.get(k) for k in ("epoch", "lsn", "first", "crc"))
-    if not all(type(v) is int and v >= 0 for v in (epoch, lsn, first, crc)):
+    if not all(type(v) is int and v >= 0 for v in (epoch, lsn, first, crc)) or crc >> 32:
         return _drop(conn)
+    if server.follower and not server.follower.closing and server.last_now <= server.silent_at:
+        return _drop(conn)  # a second follower while the first acks: displaced, the first would lack acked writes
     if epoch > state.epoch:
         raise Stale(f"a follower has epoch {epoch}, this node {state.epoch}: restart this node with --follow")
     # The follower's log is a prefix of this one if its last record is in this epoch, or in the epoch before, before
     # the record that began this one. That holds while each epoch has one leader: never promote both nodes.
-    ours = lsn <= wal.durable_lsn and (epoch == state.epoch or epoch == state.epoch - 1 and lsn < state.epoch_lsn)
+    ours = lsn <= wal.durable_lsn and (epoch == state.epoch or (epoch == state.epoch - 1 and lsn < state.epoch_lsn))
     mine = None  # this node's batch at first; b"" if its batches there start elsewhere; None if not compared
     for at, data in batches(wal.disk, first) if first and ours else ():
         if at > first:
             break
         mine = data if at == first else b""
-    if (not ours and epoch == state.epoch) or mine is not None and mine[4:8] != struct.pack("<I", crc):  # two leaders
+    if (not ours and epoch == state.epoch) or (mine is not None and mine[4:8] != struct.pack("<I", crc)):
         conn.out += protocol.frame({"op": "diverged"})
         print(f"duraq: DIVERGED: the follower's log (epoch {epoch}, LSN {lsn}) is not a prefix of this one",
-              flush=True)
+              file=sys.stderr, flush=True)  # two leaders in one epoch
         return _drop(conn, keep_out=True)
-    if not ours or lsn and mine is None or lsn < wal.durable_lsn and read_from(wal.disk, lsn + 1, 1) is None:
+    if not ours or (lsn and mine is None) or (lsn < wal.durable_lsn and read_from(wal.disk, lsn + 1, 1) is None):
         lsn = -1  # an older epoch's tail, a last batch not compared, or compacted past it: it starts from a snapshot
     if server.follower:
         _drop(server.follower)
@@ -104,7 +107,7 @@ def attach(server, conn, hello: dict) -> None:
         server.acked = 0
     else:
         server.acked = lsn
-    server.follower, server.next_lsn = conn, lsn + 1
+    server.follower, server.next_lsn, server.silent_at = conn, lsn + 1, server.last_now + 3 * BEAT_MS
 
 
 def pump(server) -> None:
@@ -116,7 +119,7 @@ def pump(server) -> None:
             lsn = got[0].get("lsn")
             if got[0].get("op") != "acked" or type(lsn) is not int:
                 raise protocol.FrameError("not an ack")
-            server.acked = max(server.acked, lsn)
+            server.acked, server.silent_at = max(server.acked, lsn), server.last_now + 3 * BEAT_MS
     except protocol.FrameError:
         return _drop(conn)
     while len(conn.out) < SEND_HIGH and server.next_lsn <= wal.durable_lsn:
@@ -152,14 +155,14 @@ class Follower:
     def __init__(self, disk: Disk, cfg: Config, send: Callable[[bytes], None]) -> None:
         self.disk, self.cfg, self.send = disk, cfg, send
         was_synced = UNSYNCED not in disk.names()
-        self.unsync()  # until it has caught up with this leader again
         try:
             self.engine = open_engine(disk, cfg)
         except Corruption:
-            if was_synced:
+            if was_synced:  # refuse, and leave the directory as it was: a second start must refuse too
                 raise
             self.wipe()  # a resync that a crash interrupted; a follower out of sync holds nothing the leader lacks
             self.engine = open_engine(disk, cfg)
+        self.unsync()  # until it has caught up with this leader again
         self.inbuf = bytearray()
         self.target = -1  # the leader's durable LSN when it welcomed this follower; -1 before a welcome
 
@@ -209,6 +212,8 @@ class Follower:
                 if header.get("epoch") != self.engine.state.epoch:  # out of sync before a newer epoch is written
                     self.unsync()
                 self.target = header["target"]
+                if self.synced:  # the leader's sign of life; never while unsynced: it may hold an older epoch's tail
+                    self.send(protocol.frame({"op": "acked", "lsn": self.engine.wal.durable_lsn}))
             elif op == "snapshot" and type(header.get("lsn")) is int:
                 self.install(payload, header["lsn"])
                 lsn = self.engine.wal.durable_lsn

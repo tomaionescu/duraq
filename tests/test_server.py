@@ -1,6 +1,7 @@
 """The server loop without sockets (Server on a SimDisk), and the real server and client on a loopback port."""
 
 import os
+import pickle
 import re
 import signal
 import socket
@@ -384,7 +385,10 @@ def test_a_client_that_stops_reading_stalls_no_one_and_is_dropped(tmp_path):
 def test_serve_on_a_missing_directory_or_a_taken_port_exits_with_2(tmp_path, capsys):
     from duraq.__main__ import main
     assert main(["serve", "--dir", str(tmp_path / "missing"), "--port", "0"]) == 2
-    assert "No such file" in capsys.readouterr().err
+    assert "missing does not exist or is not a directory" in capsys.readouterr().err
+    (tmp_path / "high").mkdir()  # its own directory: the lock stays held in this process
+    assert main(["serve", "--dir", str(tmp_path / "high"), "--port", "70000"]) == 2  # not 1, and no traceback
+    assert capsys.readouterr().err == "duraq: bind(): port must be 0-65535.\n"
     with socket.create_server(("127.0.0.1", 0)) as taken:  # in a subprocess: a wrong bind would serve, not hang here
         r = subprocess.run([sys.executable, "-m", "duraq", "serve", "--dir", str(tmp_path), "--port",
                             str(taken.getsockname()[1])], cwd=ROOT, capture_output=True, text=True, timeout=20)
@@ -553,6 +557,14 @@ def test_unknown_names_the_first_call_without_a_reply_and_keeps_the_replies_befo
     with pytest.raises(Unknown) as e:
         c.pipeline([("lease", (1, 1000)), ("ack", (5, 1))])
     assert (e.value.op, e.value.args, e.value.replies) == ("ack", (5, 1), [("OK", [(5, 1, NOW, b"p")])])
+
+
+def test_unknown_says_what_happened_and_survives_pickle():
+    """A worker in a process pool that raises Unknown: the pool pickles it back to the parent."""
+    e = Unknown("ack", (5, 1), [("OK", None)])
+    assert str(e) == "no reply to ack; it may or may not have run"
+    copy = pickle.loads(pickle.dumps(e))
+    assert (copy.op, copy.args, copy.replies, str(copy)) == ("ack", (5, 1), [("OK", None)], str(e))
 
 
 def test_a_closed_server_end_is_unknown_at_once():

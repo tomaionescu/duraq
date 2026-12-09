@@ -64,8 +64,8 @@ class State:
             job_id, attempt, deadline = LEASE.unpack(payload)
             job = self._job(lsn, job_id, READY)
             if attempt != job.attempts + 1:
-                raise Corruption(f"record {lsn}", 0, f"lease of job {job_id} on attempt {attempt} "
-                                                     f"after attempt {job.attempts}")
+                raise Corruption(f"record {lsn}", None, f"lease of job {job_id} on attempt {attempt} "
+                                                        f"after attempt {job.attempts}")
             job.state, job.attempts, job.time_ms = LEASED, attempt, deadline
             self.leased += 1
         elif rtype == R_ACK:
@@ -84,16 +84,16 @@ class State:
         elif rtype == R_EPOCH:
             epoch, paired = EPOCH.unpack(payload) if len(payload) == EPOCH.size else (-1, 0)
             if epoch < self.epoch or paired > 1:
-                raise Corruption(f"record {lsn}", 0, f"epoch {epoch} after epoch {self.epoch}, or paired {paired}")
+                raise Corruption(f"record {lsn}", None, f"epoch {epoch} after epoch {self.epoch}, or paired {paired}")
             self.epoch_lsn = lsn if epoch > self.epoch else self.epoch_lsn
             self.epoch, self.paired = epoch, bool(paired)
         else:
-            raise Corruption(f"record {lsn}", 0, f"unknown record type {rtype}")
+            raise Corruption(f"record {lsn}", None, f"unknown record type {rtype}")
 
     def _job(self, lsn: int, job_id: int, state: int) -> Job:
         job = self.jobs.get(job_id)
         if job is None or job.state != state:
-            raise Corruption(f"record {lsn}", 0, f"job {job_id} is not in state {state}")
+            raise Corruption(f"record {lsn}", None, f"job {job_id} is not {('READY', 'LEASED', 'DEAD')[state]}")
         return job
 
     def _remove(self, job: Job) -> None:

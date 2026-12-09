@@ -9,7 +9,7 @@ import pathlib
 import platform
 import subprocess
 
-RESULTS = pathlib.Path(__file__).resolve().parent / "results"
+RESULTS = pathlib.Path(os.environ.get("DURAQ_BENCH_RESULTS") or pathlib.Path(__file__).resolve().parent / "results")
 LABELS = {"full": "full", "fsync": "fsync (not power-safe on macOS)", "none": "none (page cache only)"}
 
 

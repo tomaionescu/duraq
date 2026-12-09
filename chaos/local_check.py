@@ -74,4 +74,6 @@ def main(harness: str, options: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        sys.exit("usage: " + __doc__.split("\n\n")[1].strip())  # the usage line; exit status 1
     sys.exit(main(sys.argv[1], sys.argv[2:]))

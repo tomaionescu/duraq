@@ -33,10 +33,11 @@ class Pair:
         self.client, self.pipe = self.server.connect(), self.server.connect()
         self.follower = Follower(follower, cfg, self.pipe.inbuf.extend)
         self.pipe.inbuf += self.follower.hello()
+        self.now = 1000
 
     def spin(self, rounds: int = 4) -> None:
         for _ in range(rounds):
-            self.server.iterate(1000)
+            self.server.iterate(self.now)
             if self.pipe.out:
                 data = bytes(self.pipe.out)
                 self.pipe.out.clear()
@@ -192,7 +193,7 @@ def test_promote_on_both_nodes_is_reported_as_diverged(capsys):
     p = Pair(a, b)  # b follows a again
     with pytest.raises(Diverged):
         p.spin()
-    assert "DIVERGED" in capsys.readouterr().out
+    assert "DIVERGED" in capsys.readouterr().err  # stderr, like every diagnostic: stdout may be a closed pipe
     assert b"b" in recovered(b).keys  # nothing was wiped: the operator decides
 
 
@@ -238,6 +239,7 @@ def test_two_hellos_in_one_iteration_send_no_unsynced_pairing():
     follower = Follower(b, CFG, lambda data: None)
     c1, c2 = server.connect(), server.connect()
     c1.inbuf += follower.hello()
+    c1.closing = True  # it reconnected: the first connection's end came with the second hello
     c2.inbuf += follower.hello()
     server.iterate(1000)
     follower.receive(bytes(c2.out))
@@ -277,7 +279,7 @@ def test_inspect_and_promote_print_the_epoch(tmp_path, capsys):
     """The operator compares the follower's epoch with the one the last promote printed (README, failover)."""
     assert main(["promote", "--dir", str(tmp_path)]) == 0
     assert "promoted to epoch 1 at LSN 1 (from epoch 0)" in capsys.readouterr().out
-    assert main(["inspect", str(tmp_path)]) == 0
+    assert main(["inspect", "--dir", str(tmp_path)]) == 0
     assert "epoch 1, paired 0" in capsys.readouterr().out
 
 
@@ -435,9 +437,10 @@ def test_a_follower_in_sync_that_does_not_recover_refuses_to_start():
     seg = [n for n in b.names() if n.startswith("seg-")][0]
     b.flip(seg, 30, 1)  # damage the first batch; later batches are intact
     files = {name: b.read(name) for name in b.names()}
-    with pytest.raises(Corruption):
-        Follower(b, CFG, lambda data: None)
-    assert {name: b.read(name) for name in b.names() if name != UNSYNCED} == files
+    for _ in range(2):  # a second start (a restart policy) must refuse too, not wipe the only copy
+        with pytest.raises(Corruption):
+            Follower(b, CFG, lambda data: None)
+        assert {name: b.read(name) for name in b.names()} == files
 
 
 def test_a_follower_two_epochs_behind_gets_a_snapshot():
@@ -522,6 +525,102 @@ def test_a_follower_that_hears_its_leader_keeps_the_link():
         up.connect(now + replica.BEAT_MS)
         assert up.sock is sock, "the follower closed a link on which it had just heard its leader"
         peer.close()
+    finally:
+        up.close()
+        listener.close()
+
+
+def test_a_paired_leader_whose_follower_stops_acking_leases_nothing():
+    """A hung follower keeps its connection open. Each lease would wait for it and use up an attempt that no worker
+    sees, until the job is dead. A synced follower acks every heartbeat, so the leader sees it is silent."""
+    p = Pair(SimDisk(), SimDisk())
+    assert p.call("enqueue", b"one", b"1")[0] == "OK"
+    p.now += 3 * replica.BEAT_MS
+    p.spin()  # a heartbeat, acked
+    p.follower.send = lambda data: None  # it hears the leader and acks nothing
+    p.now += 3 * replica.BEAT_MS + 1
+    lsn = p.server.engine.wal.last_lsn
+    assert p.call("lease", 1, 1000) == ("OK", []) and p.server.engine.wal.last_lsn == lsn
+    p.follower.send = p.pipe.inbuf.extend
+    p.now += replica.BEAT_MS
+    p.spin()
+    assert p.call("lease", 1, 1000)[1][0][3] == b"one"
+
+
+def test_a_returning_old_leader_acks_nothing_before_it_installs_the_snapshot():
+    """a wrote a record in epoch 0 that b never got; b was promoted. a returns as b's follower, gets a welcome and
+    then a snapshot. An ack of its own durable LSN on that welcome would release b's replies before a second disk
+    holds their records: a's LSN 3 is not b's LSN 3."""
+    a, b = SimDisk(), SimDisk()
+    p = Pair(a, b)
+    assert p.call("enqueue", b"one", b"1")[0] == "OK"
+    p.server.close(p.pipe)
+    assert p.call("enqueue", b"x", b"x") is None  # synced on a only
+    alone(b, b"b1")
+    server, sent = Server(open_engine(b, CFG)), []
+    pipe = server.connect()
+    follower = Follower(a, CFG, sent.append)
+    pipe.inbuf += follower.hello()
+    server.iterate(1000)
+    welcome = protocol.parse(pipe.out, 1 << 20)
+    assert welcome[0]["op"] == "welcome" and b'"snapshot"' in pipe.out[welcome[2]:]
+    follower.receive(bytes(pipe.out[:welcome[2]]))
+    assert not sent, "G14: the ack of an older epoch's tail counts as a copy of the leader's records"
+
+
+def test_a_second_follower_is_refused_while_the_first_acks():
+    """Two nodes started with --follow toward one leader. The second must not displace the first: the first would
+    then pass promote's check and lack writes that the leader acknowledged on the second's acks."""
+    a, b, c = SimDisk(), SimDisk(), SimDisk()
+    p = Pair(a, b)
+    assert p.call("enqueue", b"one", b"1")[0] == "OK" and p.follower.synced
+    other = p.server.connect()
+    second = Follower(c, CFG, other.inbuf.extend)
+    other.inbuf += second.hello()
+    p.spin()
+    assert p.server.follower is p.pipe and other.closing and UNSYNCED in c.names()
+    p.follower.send = lambda data: None  # the first stops acking
+    p.now += 3 * replica.BEAT_MS + 1
+    third = p.server.connect()
+    third.inbuf += second.hello()
+    p.server.iterate(p.now)
+    assert p.server.follower is third and p.pipe.closing
+
+
+@pytest.mark.parametrize("crc", [1 << 32, -1, "0"])
+def test_a_hostile_follow_hello_is_dropped_and_the_leader_keeps_serving(crc):
+    p = Pair(SimDisk(), SimDisk())
+    assert p.call("enqueue", b"one", b"1")[0] == "OK"
+    bad = p.server.connect()
+    bad.inbuf += protocol.frame({"op": "follow", "epoch": 0, "lsn": 1, "first": 1, "crc": crc})
+    p.spin()
+    assert bad.closing and p.server.follower is p.pipe
+    assert p.call("enqueue", b"two", b"2") == ("OK", 3)
+
+
+def test_a_follower_says_once_what_is_wrong_with_its_leader(capsys):
+    """Not silent, and not a line every 100 ms: a leader that cannot be reached, or one that is itself a follower."""
+    with socket.create_server(("127.0.0.1", 0)) as gone:
+        port = gone.getsockname()[1]  # nothing listens there once it is closed
+    up = server_mod._Upstream(f"127.0.0.1:{port}", SimDisk(), CFG, selectors.DefaultSelector())
+    for i in range(3):
+        up.connect(i * server_mod.WAKE_MS)
+    assert capsys.readouterr().err.count("duraq: cannot reach the leader: ") == 1
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(5)
+    up = server_mod._Upstream(f"127.0.0.1:{listener.getsockname()[1]}", SimDisk(), CFG, selectors.DefaultSelector())
+    try:
+        for i in range(3):
+            up.connect(i * server_mod.WAKE_MS)
+            peer = listener.accept()[0]
+            peer.sendall(protocol.frame({"id": None, "status": "NOT_LEADER", "value": "127.0.0.1:1"}))
+            for _ in range(100):
+                if not up.sock:
+                    break
+                up.read()
+                time.sleep(0.01)
+            peer.close()
+        assert capsys.readouterr().err.count("NOT_LEADER") == 1
     finally:
         up.close()
         listener.close()

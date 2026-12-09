@@ -17,10 +17,10 @@ MAX_BODY = 4 * 1024 * 1024
 
 
 class Corruption(Exception):
-    """The files contradict the crash model. Carries the file name and byte offset."""
+    """The files contradict the crash model. Carries the file name and byte offset (None for a record)."""
 
-    def __init__(self, name: str, offset: int, reason: str) -> None:
-        super().__init__(f"{name} at byte {offset}: {reason}")
+    def __init__(self, name: str, offset: int | None, reason: str) -> None:
+        super().__init__(f"{name}{'' if offset is None else f' at byte {offset}'}: {reason}")
         self.name = name
         self.offset = offset
 

@@ -68,11 +68,11 @@ ENTRIES += [
      "bad snapshot header"),
     ("Z15", "segments unlinked before the snapshot rename is durable", "duraq/recovery.py",
      "    disk.rename(tmp, name)\n    disk.sync_dir()\n", "    disk.rename(tmp, name)\n", CC,
-     "gap: the log starts after the snapshot"),
+     "gap: no snapshot or segment holds LSN"),
     ("Z16", "idempotency keys missing from the snapshot", "duraq/state.py",
      "        self.keys = {key: job_id for job_id, key in ids}\n", "", SIM, "H7:"),
     ("Z17", "replay applies the record at the snapshot LSN again", "duraq/recovery.py",
-     "            if lsn > snap_lsn:\n", "            if lsn >= snap_lsn:\n", CC, "is not in state"),
+     "            if lsn > snap_lsn:\n", "            if lsn >= snap_lsn:\n", CC, "is not LEASED"),
     ("Z18", "no sync_dir after a roll", "duraq/wal.py",
      "        self.disk.sync(name)\n        self.disk.sync_dir()\n", "        self.disk.sync(name)\n", CC,
      "gap: the segment starts at LSN"),
@@ -170,13 +170,16 @@ def run_entry(entry) -> tuple[bool, str]:
 def main() -> None:
     print("| # | Planted bug | Test | Caught | Case that failed | Seconds |")
     print("|---|---|---|---|---|---|")
+    missed = 0
     for entry in ENTRIES:
         began = time.perf_counter()
         caught, output = run_entry(entry)
         seconds = time.perf_counter() - began
+        missed += not caught
         case = re.search(r"case (\d+):", output)
         print(f"| {entry[0]} | {entry[1]} | `{entry[5].split('::')[1]}` | {'yes' if caught else 'NO'} "
               f"| {case.group(1) if case else '-'} | {seconds:.1f} |")
+    sys.exit(missed and 1)  # a planted bug that no test caught
 
 
 if __name__ == "__main__":

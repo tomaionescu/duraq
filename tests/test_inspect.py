@@ -1,4 +1,4 @@
-"""python -m duraq inspect DIR: files with LSN ranges, verification, the canonical-state hash. It changes nothing."""
+"""python -m duraq inspect --dir DIR: files with LSN ranges, verification, the canonical-state hash. Changes nothing."""
 
 import hashlib
 import os
@@ -34,7 +34,7 @@ def files(path):
 def test_inspect_lists_verifies_and_hashes(tmp_path, capsys):
     digest = make_dir(tmp_path)
     before = files(tmp_path)
-    assert main(["inspect", str(tmp_path)]) == 0
+    assert main(["inspect", "--dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out.splitlines()
     assert files(tmp_path) == before
     assert out[:-2] == [
@@ -51,7 +51,7 @@ def test_inspect_reports_a_torn_tail_and_does_not_truncate_it(tmp_path, capsys):
     with open(tmp_path / "seg-00000000000000000011.log", "ab") as f:
         f.write(b"torn")
     before = files(tmp_path)
-    assert main(["inspect", str(tmp_path)]) == 0
+    assert main(["inspect", "--dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "segment at LSN 11, no records; invalid from byte 24\n" in out and f"state sha256 {digest}" in out
     assert files(tmp_path) == before
@@ -64,7 +64,7 @@ def test_inspect_reports_corruption(tmp_path, capsys):
     data[30] ^= 1
     path.write_bytes(data)
     (tmp_path / "snap-00000000000000000009.tmp").write_bytes(b"half")
-    assert main(["inspect", str(tmp_path)]) == 1
+    assert main(["inspect", "--dir", str(tmp_path)]) == 1
     out = capsys.readouterr().out
     assert "segment at LSN 7, no records; invalid from byte 24, with a valid batch after it" in out
     assert "snapshot in progress; recovery removes it" in out
@@ -79,7 +79,7 @@ def test_inspect_reports_a_damaged_snapshot_and_header(tmp_path, capsys):
         data = bytearray((tmp_path / name).read_bytes())
         data[off] ^= 1
         (tmp_path / name).write_bytes(data)
-    assert main(["inspect", str(tmp_path)]) == 1
+    assert main(["inspect", "--dir", str(tmp_path)]) == 1
     out = capsys.readouterr().out
     assert "snapshot, damaged: snap-00000000000000000006.snap at byte 48: bad snapshot body" in out
     assert "seg-00000000000000000011.log  24 bytes  segment, bad header" in out
@@ -88,14 +88,21 @@ def test_inspect_reports_a_damaged_snapshot_and_header(tmp_path, capsys):
 def test_inspect_lists_other_files_as_not_duraq(tmp_path, capsys):
     digest = make_dir(tmp_path)
     (tmp_path / "seg-00000000000000000007.log~").write_bytes(b"editor backup")
-    assert main(["inspect", str(tmp_path)]) == 0
+    assert main(["inspect", "--dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "seg-00000000000000000007.log~  13 bytes  not a duraq file" in out and f"state sha256 {digest}" in out
 
 
+def test_inspect_names_the_lock_file_of_serve(tmp_path, capsys):
+    make_dir(tmp_path)
+    (tmp_path / "LOCK").touch()  # serve and promote create it
+    assert main(["inspect", "--dir", str(tmp_path)]) == 0
+    assert "LOCK  0 bytes  lock file of serve and promote" in capsys.readouterr().out
+
+
 def test_python_m_duraq(tmp_path):
     digest = make_dir(tmp_path)
-    result = subprocess.run([sys.executable, "-m", "duraq", "inspect", str(tmp_path)], cwd=ROOT,
+    result = subprocess.run([sys.executable, "-m", "duraq", "inspect", "--dir", str(tmp_path)], cwd=ROOT,
                             capture_output=True, text=True)
     assert result.returncode == 0 and result.stdout.endswith(f"state sha256 {digest}\n"), result.stderr
 
@@ -103,7 +110,7 @@ def test_python_m_duraq(tmp_path):
 def test_inspect_skips_subdirectories_and_reports_a_missing_dir(tmp_path, capsys):
     (tmp_path / "empty").mkdir()
     (tmp_path / "empty" / "lost+found").mkdir()
-    assert main(["inspect", str(tmp_path / "empty")]) == 0
+    assert main(["inspect", "--dir", str(tmp_path / "empty")]) == 0
     assert "lost+found" not in capsys.readouterr().out
-    assert main(["inspect", str(tmp_path / "missing")]) == 2
-    assert "error:" in capsys.readouterr().err
+    assert main(["inspect", "--dir", str(tmp_path / "missing")]) == 2
+    assert capsys.readouterr().err == f"duraq: {tmp_path / 'missing'} does not exist or is not a directory\n"

@@ -5,12 +5,18 @@ build-backend = "hatchling.build"
 [project]
 name = "duraq"
 version = "0.1.0"
-description = "A single-node durable job queue with its own write-ahead log, a TCP server and a blocking client"
+description = "A single-node durable job queue with its own write-ahead log, a TCP server, a blocking client and replication to one follower"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Toma Ionescu" }]
 requires-python = ">=3.10"
 dependencies = []
+
+[dependency-groups]
+test = ["pytest>=9", "hypothesis>=6"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/bench/results", "/chaos/results"]  # raw outputs, 13 MB; the scripts and tests stay
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

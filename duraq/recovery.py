@@ -46,7 +46,7 @@ def recover(disk: Disk, apply: Callable[[int, int, bytes], None],
     while len(segments) > 1 and int(segments[1][4:24]) <= snap_lsn + 1:  # 3
         disk.unlink(segments.pop(0))
     if segments and int(segments[0][4:24]) > snap_lsn + 1:  # 4
-        raise Corruption(segments[0], 0, f"gap: the log starts after the snapshot at LSN {snap_lsn}")
+        raise Corruption(segments[0], 0, f"gap: no snapshot or segment holds LSN {snap_lsn + 1}")
     if segments:  # 5, for the last segment
         data = disk.read(segments[-1])
         if decode_header(data) is None and len(data) <= SEG_HEADER.size:

@@ -17,6 +17,7 @@ The server runs in a child process; each loop iteration is timed (Server.iterate
 records of each commit are counted. Raw results: quantile sketches (1,001 points, the last is the maximum).
 
     python bench/server_bench.py b3|b7|b10|b12 [--runs 5] [--seconds 4]
+        [--clients 1 4 16 64 256] [--shares 0.5 0.8 0.95] [--preload 100000]   fewer or smaller cases, for a smoke run
     python bench/server_bench.py --table bench/results/b3-TIME.json.gz
 """
 
@@ -333,6 +334,9 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--dir", default=None)
+    parser.add_argument("--clients", type=int, nargs="+", default=[1, 4, 16, 64, 256])  # closed loop, B3, B10, B12
+    parser.add_argument("--shares", type=float, nargs="+", default=[0.5, 0.8, 0.95])  # open loop, of the best rate
+    parser.add_argument("--preload", type=int, default=100_000)  # jobs recovered at start, B7
     parser.add_argument("--table")
     parser.add_argument("--serve", nargs=5)
     args = parser.parse_args()
@@ -341,7 +345,7 @@ def main() -> None:
     if args.table:
         print(table(load(args.table)))
         return
-    result = {"meta": machine(), "runs": args.runs, "seconds": args.seconds, "rows": []}
+    result = {"meta": machine(), "runs": args.runs, "seconds": args.seconds, "preload": args.preload, "rows": []}
     rows = result["rows"]
     with multiprocessing.get_context("spawn").Pool(GENERATORS) as pool:
         if args.which in ("b3", "b10", "b12"):
@@ -350,7 +354,7 @@ def main() -> None:
             for label, sync in engines:
                 engine, follow = ("duraq", True) if label == "follower" else (label, False)
                 closed_rows = []
-                for clients in (1, 4, 16, 64, 256):
+                for clients in args.clients:
                     for _ in range(args.runs):
                         row = run_closed(pool, args.dir, engine, sync, clients, args.seconds, follow=follow)
                         closed_rows.append(row | {"kind": "closed", "engine": label, "sync": sync})
@@ -359,7 +363,7 @@ def main() -> None:
                 if sync == "none":
                     continue
                 top = best_rate(closed_rows)
-                for share in (0.5, 0.8, 0.95):
+                for share in args.shares:
                     for _ in range(args.runs):
                         row = run_open(pool, args.dir, engine, top * share, args.seconds, follow)
                         rows.append(row | {"kind": "open", "engine": label, "sync": sync, "share": share})
@@ -367,7 +371,7 @@ def main() -> None:
         else:
             for gc_mode in ("on", "freeze", "off"):
                 for _ in range(args.runs):
-                    row = run_closed(pool, args.dir, "duraq", "full", 64, args.seconds * 2.5, True, gc_mode, 100_000)
+                    row = run_closed(pool, args.dir, "duraq", "full", 64, args.seconds * 2.5, True, gc_mode, args.preload)
                     rows.append(row | {"kind": "b7", "engine": "duraq", "sync": "full", "gc": gc_mode})
                     print("gc", gc_mode, row["jobs"], f"load {row['load'][0]:.0f}", flush=True)
     print(f"wrote bench/results/{save(args.which, result).name}")

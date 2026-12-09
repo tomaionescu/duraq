@@ -19,7 +19,8 @@ COUNTS = ("lost", "concurrent", "dup_unexplained", "dup_complete", "lease_overla
 LIMITS = """
 What this verdict cannot see (DESIGN.md section 12, README.md "The outside checker"):
 - A broker restart is a process crash (STOPSIGNAL SIGKILL): the page cache survives, so a missing sync is not found.
-- In the container the server runs on Linux, so F_FULLFSYNC is not used. Power loss is tested by CE and SIM only.
+- In CI the server runs in a Linux container, where F_FULLFSYNC does not exist; local runs on macOS use it.
+  Power loss is tested by CE and SIM only.
 - The producer is never cut off, so a retried enqueue is never tested, and a duplicate near a restart is excused."""
 
 
