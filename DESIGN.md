@@ -479,6 +479,8 @@ Invariant at every step: the directory holds one valid snapshot S and segments t
 
 The server reads the wall clock once per loop iteration and clamps it: `now = max(wall, last_now)`. `last_now` is not persisted. After a backward jump, server time stands still until the wall clock passes `last_now`: for the length of the jump no lease expires and no backoff ends. Times written during a forward jump (enqueue time, `ready_at`, deadline) delay those jobs by the same amount, also after a restart. G9 still holds; the delay is not bounded by `lease_ms`. Only the engine sees `now`. Records carry the times they need (`ready_at`, `deadline`), so replay never reads a clock.
 
+Replication uses a separate monotonic clock for heartbeats and silence on the link. The server supplies both clocks to `Server.iterate`. SIM2 supplies its simulated elapsed time. For callers that pass only wall time, the loop uses clamped server time for both.
+
 ### 7.7 Limits and admission
 
 | Resource | Default limit | Effect at the limit |
@@ -1106,6 +1108,9 @@ Changes after M6, in commit f550f08 ([CHANGELOG.md](CHANGELOG.md), "Unreleased")
 46. **`client.Unknown`** has a readable message and can be pickled, so a process pool can send it back from a worker.
 47. **The line limit rises again, from under 3,400 to under 3,450.** The fixes of items 37 to 46 and an exit status for `tests/zoo.py` added about 20 lines. The other choice was to drop the `Disk` interface of 4.3 to make room; the interface stayed.
 48. **Benchmarks and packaging.** `bench/sqlite_engine.py` runs under the M6 server loop again (B10 was measured with this change); `tests/test_bench_smoke.py` runs every benchmark script at its smallest size; `DURAQ_BENCH_RESULTS` names another results directory; `server_bench.py` takes `--clients`, `--shares` and `--preload`; `pyproject.toml` describes replication, has a `test` dependency group and leaves test and benchmark outputs out of the source package. Line budget after items 37 to 48 (`python3 tools/line_budget.py`): source 1,699, harness 1,715, together 3,414, under the limit of 3,450.
+49. **An old tail can be as long as the new log.** After a failover the returning leader may have unacknowledged writes. With the old pairing and an equal or greater LSN it could remove `UNSYNCED` as soon as the new leader welcomed it, before receiving the snapshot. The follower now also checks the epoch of that welcome. The operator must still check the epoch before promotion because a disconnected follower cannot know about a promotion elsewhere.
+50. **Time on the link.** A backward adjustment of wall time could stall heartbeats and let the leader grant leases to workers whose replies would then wait for a silent follower. A forward jump could cause the leader to treat a live follower as silent. Both nodes now use monotonic time for the link (7.6).
+51. **Catch-up within a segment (item 36).** The leader keeps the segment name, next LSN and byte offset for one connection. It checks the current segment list on each read and resumes only at that exact LSN in that segment. Appends leave the prefix intact. New batches still pass the same LSN and checksum checks. A missing batch after compaction still forces a reconnect. At reconnect the follower keeps only the last batch of its scan to form its hello. Both nodes still read whole segment files.
 
 ---
 

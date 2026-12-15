@@ -4,6 +4,8 @@ Each milestone is one commit. What changed against the design, and why, is in [D
 
 ## Unreleased: fixes after M6
 
+- A returning node keeps `UNSYNCED` until it reaches the leader's epoch, target LSN and pairing. A long tail from a previous epoch no longer clears the marker early.
+- Link timers use elapsed time across wall-clock changes. During catch-up the leader can resume decoding within a segment, and reconnecting followers keep only the last batch of the scan for their hello.
 - A paired leader leases nothing while its follower is missing or has not acked for 3 s, and a second `--follow` toward the same leader is refused while the first one acks.
 - A follower in sync no longer wipes itself on a second start after a failed recovery; a hostile follow hello is dropped, a port outside 0 to 65535 exits with 2, and `DIVERGED` is printed on stderr. Details: DESIGN.md 11.6 items 37 to 48.
 - `inspect` takes `--dir`; errors start with `duraq:`; the follower logs what is wrong with its link once; benchmark B10 runs again, and a smoke test runs every benchmark.

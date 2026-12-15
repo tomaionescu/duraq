@@ -48,9 +48,10 @@ class Server:
         self.engine = engine
         self.leader = leader  # set on a follower: every request gets NOT_LEADER with this address
         self.follower: Conn | None = None  # the follower's connection (DESIGN.md 13)
-        self.acked = self.silent_at = 0  # the LSN the follower last acked; after this server time it is silent
+        self.acked = self.silent_at = 0  # the LSN the follower last acked; monotonic cutoff for silence
         self.next_lsn = 0  # the next LSN to send to the follower
-        self.beat_at = 0  # server time of the next heartbeat on an idle follower link
+        self.cursor = replica.Cursor()
+        self.link_ms = self.beat_at = 0  # monotonic clock and next heartbeat on an idle follower link
         self.max_records, self.max_bytes = max_batch_records, max_batch_bytes
         self.conns: list[Conn] = []
         self.last_now = 0  # not persisted (DESIGN.md 7.6)
@@ -67,9 +68,11 @@ class Server:
         if conn is self.follower:
             self.follower = None
 
-    def iterate(self, wall_ms: int) -> int | None:
-        """One loop iteration. Returns the next lease deadline, or None. An OSError must end the process."""
+    def iterate(self, wall_ms: int, mono_ms: int | None = None) -> int | None:
+        """One loop iteration. Returns the next lease deadline, or None. An OSError must end the process.
+        Pass elapsed milliseconds for link timers on every call, or omit them to use the clamped wall clock."""
         now = self.last_now = max(wall_ms, self.last_now)
+        self.link_ms = now if mono_ms is None else mono_ms  # one-clock callers keep their previous semantics
         deadline = None if self.leader else self.engine.tick(now)
         wal = self.engine.wal
         self.full, taken, count = False, True, 0
@@ -123,7 +126,7 @@ class Server:
             op, result = None, ("NOT_LEADER", self.leader) if self.leader else ("BAD_REQUEST", None)
         else:
             method = getattr(self.engine, op)
-            if op == "lease" and self.engine.state.paired and (self.follower is None or now > self.silent_at):
+            if op == "lease" and self.engine.state.paired and (self.follower is None or self.link_ms > self.silent_at):
                 result, gate = ("OK", []), 0  # held, a lease would use up an attempt that no worker sees
             else:
                 result, gate = method(*args, now) if op in TAKES_NOW else method(*args)
@@ -175,7 +178,7 @@ def serve(disk: Disk, port: int, cfg: Config | None = None, host: str = "127.0.0
             conn.inbuf += data
             if not data:  # the client sent all it will: run what came, send the replies, then close
                 conn.closing = True
-        deadline = _fail_stop(server.iterate, time.time_ns() // 1_000_000)
+        deadline = _fail_stop(server.iterate, time.time_ns() // 1_000_000, time.monotonic_ns() // 1_000_000)
         mono = time.monotonic_ns() // 1_000_000  # the stall timer must not follow jumps of the wall clock
         if up:
             up.connect(mono)

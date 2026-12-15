@@ -11,6 +11,7 @@ the leader repeats its welcome every BEAT_MS, so a follower that hears nothing f
 
 import struct
 import sys
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from duraq import protocol
@@ -33,22 +34,35 @@ class Stale(Exception):
     """A follower has a higher epoch than this leader: another node was promoted, and this one must follow it."""
 
 
-def batches(disk: Disk, lsn: int):
+@dataclass(slots=True)
+class Cursor:
+    """Next batch in one connection's append-only stream. Reconnect starts a fresh scan."""
+    segment: str = ""
+    lsn: int = 0
+    offset: int = 0
+
+
+def batches(disk: Disk, lsn: int, cursor: Cursor | None = None):
     """(first_lsn, bytes) of each batch in the segments, oldest first, from the segment that holds lsn."""
     names = owned(disk.names(), seg_name)
     for i, name in enumerate(names):
         if i + 1 < len(names) and int(names[i + 1][4:24]) <= lsn:
             continue
         data, at, off = disk.read(name), int(name[4:24]), SEG_HEADER.size
+        # Compaction can remove a segment. Resume only on an exact match in the current directory.
+        if cursor and cursor.segment == name and cursor.lsn == lsn:
+            at, off = cursor.lsn, cursor.offset
         while got := decode_batch(data, off, at):
+            if cursor:
+                cursor.segment, cursor.lsn, cursor.offset = name, at + len(got[0]), got[1]
             yield at, data[off:got[1]]
             at, off = at + len(got[0]), got[1]
 
 
-def read_from(disk: Disk, lsn: int, limit: int) -> list[bytes] | None:
+def read_from(disk: Disk, lsn: int, limit: int, cursor: Cursor | None = None) -> list[bytes] | None:
     """The batches from the one that starts at lsn, about limit bytes. None if none starts there: compacted."""
     out: list[bytes] = []
-    for first, data in batches(disk, lsn):
+    for first, data in batches(disk, lsn, cursor):
         if first == lsn or out:
             out.append(data)
             limit -= len(data)
@@ -79,7 +93,7 @@ def attach(server, conn, hello: dict) -> None:
     epoch, lsn, first, crc = (hello.get(k) for k in ("epoch", "lsn", "first", "crc"))
     if not all(type(v) is int and v >= 0 for v in (epoch, lsn, first, crc)) or crc >> 32:
         return _drop(conn)
-    if server.follower and not server.follower.closing and server.last_now <= server.silent_at:
+    if server.follower and not server.follower.closing and server.link_ms <= server.silent_at:
         return _drop(conn)  # a second follower while the first acks: displaced, the first would lack acked writes
     if epoch > state.epoch:
         raise Stale(f"a follower has epoch {epoch}, this node {state.epoch}: restart this node with --follow")
@@ -87,16 +101,20 @@ def attach(server, conn, hello: dict) -> None:
     # the record that began this one. That holds while each epoch has one leader: never promote both nodes.
     ours = lsn <= wal.durable_lsn and (epoch == state.epoch or (epoch == state.epoch - 1 and lsn < state.epoch_lsn))
     mine = None  # this node's batch at first; b"" if its batches there start elsewhere; None if not compared
-    for at, data in batches(wal.disk, first) if first and ours else ():
+    cursor = Cursor()
+    for at, data in batches(wal.disk, first, cursor) if first and ours else ():
         if at > first:
             break
         mine = data if at == first else b""
+        if at == first:
+            break
     if (not ours and epoch == state.epoch) or (mine is not None and mine[4:8] != struct.pack("<I", crc)):
         conn.out += protocol.frame({"op": "diverged"})
         print(f"duraq: DIVERGED: the follower's log (epoch {epoch}, LSN {lsn}) is not a prefix of this one",
               file=sys.stderr, flush=True)  # two leaders in one epoch
         return _drop(conn, keep_out=True)
-    if not ours or (lsn and mine is None) or (lsn < wal.durable_lsn and read_from(wal.disk, lsn + 1, 1) is None):
+    if (not ours or (lsn and mine is None)
+            or (lsn < wal.durable_lsn and read_from(wal.disk, lsn + 1, 1, replace(cursor)) is None)):
         lsn = -1  # an older epoch's tail, a last batch not compared, or compacted past it: it starts from a snapshot
     if server.follower:
         _drop(server.follower)
@@ -107,7 +125,8 @@ def attach(server, conn, hello: dict) -> None:
         server.acked = 0
     else:
         server.acked = lsn
-    server.follower, server.next_lsn, server.silent_at = conn, lsn + 1, server.last_now + 3 * BEAT_MS
+    server.cursor = cursor
+    server.follower, server.next_lsn, server.silent_at = conn, lsn + 1, server.link_ms + 3 * BEAT_MS
 
 
 def pump(server) -> None:
@@ -119,23 +138,25 @@ def pump(server) -> None:
             lsn = got[0].get("lsn")
             if got[0].get("op") != "acked" or type(lsn) is not int:
                 raise protocol.FrameError("not an ack")
-            server.acked, server.silent_at = max(server.acked, lsn), server.last_now + 3 * BEAT_MS
+            server.acked, server.silent_at = max(server.acked, lsn), server.link_ms + 3 * BEAT_MS
     except protocol.FrameError:
         return _drop(conn)
     while len(conn.out) < SEND_HIGH and server.next_lsn <= wal.durable_lsn:
         if wal.last_batch and BATCH_HEADER.unpack_from(wal.last_batch)[4] == server.next_lsn:
             found = [wal.last_batch]
+            cursor = server.cursor
+            cursor.segment, cursor.lsn, cursor.offset = wal.segment, wal.durable_lsn + 1, wal.size
         else:
-            found = read_from(wal.disk, server.next_lsn, SEND_HIGH)
+            found = read_from(wal.disk, server.next_lsn, SEND_HIGH, server.cursor)
         if found is None:  # compacted past it: the follower connects again and gets a snapshot
             return _drop(conn)
         for data in found:
             conn.out += protocol.frame({"op": "batch"}, data)
             server.next_lsn += BATCH_HEADER.unpack_from(data)[3]  # its count
-    if not conn.out and server.last_now >= server.beat_at:  # everything is sent: the welcome again, as a heartbeat
+    if not conn.out and server.link_ms >= server.beat_at:  # everything is sent: the welcome again, as a heartbeat
         conn.out += protocol.frame({"op": "welcome", "epoch": server.engine.state.epoch, "target": wal.durable_lsn})
     if conn.out:
-        server.beat_at = server.last_now + BEAT_MS
+        server.beat_at = server.link_ms + BEAT_MS
 
 
 def _drop(conn, keep_out: bool = False) -> None:
@@ -164,7 +185,7 @@ class Follower:
             self.engine = open_engine(disk, cfg)
         self.unsync()  # until it has caught up with this leader again
         self.inbuf = bytearray()
-        self.target = -1  # the leader's durable LSN when it welcomed this follower; -1 before a welcome
+        self.target_epoch = self.target = -1  # epoch and durable LSN of the last welcome
 
     def unsync(self) -> None:
         if UNSYNCED not in self.disk.names():
@@ -181,9 +202,11 @@ class Follower:
     def hello(self) -> bytes:
         """The first frame on a new connection to the leader."""
         self.inbuf.clear()
-        self.target = -1
+        self.target_epoch = self.target = -1
         wal = self.engine.wal
-        first, data = ([(0, bytes(8))] + list(batches(self.disk, wal.durable_lsn)))[-1]
+        first, data = 0, bytes(8)
+        for first, data in batches(self.disk, wal.durable_lsn):
+            pass  # keep only the last batch
         return protocol.frame({"op": "follow", "epoch": self.engine.state.epoch, "lsn": wal.durable_lsn,
                                "first": first, "crc": struct.unpack_from("<I", data, 4)[0]})
 
@@ -209,7 +232,8 @@ class Follower:
             self.write(raw)
             raw = []
             if op == "welcome" and type(header.get("target")) is int:
-                if header.get("epoch") != self.engine.state.epoch:  # out of sync before a newer epoch is written
+                self.target_epoch = header.get("epoch")
+                if self.target_epoch != self.engine.state.epoch:  # out of sync before a newer epoch is written
                     self.unsync()
                 self.target = header["target"]
                 if self.synced:  # the leader's sign of life; never while unsynced: it may hold an older epoch's tail
@@ -240,8 +264,9 @@ class Follower:
         self.send(protocol.frame({"op": "acked", "lsn": engine.wal.durable_lsn}))
 
     def check(self) -> None:
-        """In sync once it holds what the leader held at the welcome, and the leader waits for it."""
-        if not self.synced and 0 <= self.target <= self.engine.wal.durable_lsn and self.engine.state.paired:
+        """A paired log must reach the welcome LSN in its epoch. An older tail may be just as long."""
+        if (not self.synced and 0 <= self.target <= self.engine.wal.durable_lsn
+                and self.engine.state.paired and self.engine.state.epoch == self.target_epoch):
             self.disk.unlink(UNSYNCED)
             self.disk.sync_dir()
             self.synced = True

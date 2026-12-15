@@ -32,8 +32,8 @@ READS = Counter()  # batches read from segments for a follower that lags, over a
 _read_from = replica.read_from
 
 
-def _counted(disk, lsn, limit):
-    found = _read_from(disk, lsn, limit)
+def _counted(disk, lsn, limit, cursor=None):
+    found = _read_from(disk, lsn, limit, cursor)
     READS["catchups"] += limit > 1 and found is not None
     return found
 
@@ -180,7 +180,7 @@ class Sim2(Sim):
         if crash:
             node.disk.crash_at = node.disk.ops + self.rng.choice([0, 1, 2, self.rng.randint(3, 12)])
         try:
-            server.iterate(self.wall())
+            server.iterate(self.wall(), self.time)
         except Crash:
             pass
         if crash:

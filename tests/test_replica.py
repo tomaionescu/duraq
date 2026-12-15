@@ -624,3 +624,166 @@ def test_a_follower_says_once_what_is_wrong_with_its_leader(capsys):
     finally:
         up.close()
         listener.close()
+
+
+def returning_pair(old_tail):
+    """Stop a paired leader after some local writes. Promote its peer, then return as a follower."""
+    a, b = SimDisk(), SimDisk()
+    p = Pair(a, b)
+    assert p.call("enqueue", b"first", b"first")[0] == "OK"
+    p.server.close(p.pipe)
+    for i in range(old_tail):
+        assert p.call("enqueue", b"held", str(i).encode()) is None
+    alone(b, b"acknowledged")
+    q = Pair(b, a)
+    q.server.iterate(q.now)
+    return q, a, b
+
+
+@pytest.mark.parametrize("old_tail", [1, 2, 3])
+def test_old_paired_log_cannot_clear_unsynced_on_a_newer_welcome(old_tail):
+    """The old leader's tail may end before, at or after the new leader's LSN.
+    Until the snapshot arrives, a matching LSN and the old pairing prove nothing."""
+    q, a, b = returning_pair(old_tail)
+    welcome, _, size = protocol.parse(q.pipe.out, 0)
+    assert (welcome["epoch"], welcome["target"]) == (1, 4)
+    assert protocol.parse(q.pipe.out[size:], 1 << 20)[0]["op"] == "snapshot"
+    q.follower.receive(bytes(q.pipe.out[:size]))
+    assert q.follower.engine.wal.durable_lsn == 2 + old_tail
+    assert b"acknowledged" not in q.follower.engine.state.keys
+    assert not q.pipe.inbuf and not q.follower.synced
+    for label, disk in a.crash_states(subsets=True):
+        assert UNSYNCED in disk.names(), label
+    q.follower.receive(bytes(q.pipe.out[size:-1]))  # all but the last byte
+    assert not q.follower.synced and UNSYNCED in a.names()
+    q.follower.receive(bytes(q.pipe.out[-1:]))
+    q.pipe.out.clear()
+    assert b"acknowledged" in q.follower.engine.state.keys
+    assert not q.follower.synced and UNSYNCED in a.names()  # new leader hasn't synced the pairing
+    q.spin()
+    assert q.follower.synced and UNSYNCED not in a.names()
+    lsn = q.server.engine.wal.durable_lsn
+    assert q.follower.engine.wal.durable_lsn == lsn and recovered(a).encode(lsn) == recovered(b).encode(lsn)
+
+
+def test_crashes_during_return_never_leave_the_old_tail_marked_ready():
+    """Interrupt each disk operation from welcome to pairing. Every ready image must hold the new job."""
+    q, a, _ = returning_pair(2)
+    start = a.ops
+    q.spin()
+    assert q.follower.synced
+    for cut in range(a.ops - start):
+        q, a, b = returning_pair(2)
+        a.crash_at = a.ops + cut
+        with pytest.raises(Crash):
+            q.spin()
+        for label, disk in a.crash_states(subsets=True):
+            if UNSYNCED not in disk.names():
+                state = recovered(disk)
+                assert state.epoch == 1 and state.paired and b"acknowledged" in state.keys, (cut, label)
+            restarted = Pair(SimDisk({n: b.read(n) for n in b.names()}), disk)
+            restarted.spin()
+            lsn = restarted.server.engine.wal.durable_lsn
+            assert restarted.follower.synced and recovered(disk).encode(lsn) == restarted.server.engine.state.encode(lsn)
+
+
+def test_a_wall_clock_rollback_neither_stalls_heartbeats_nor_extends_a_silent_link():
+    p = Pair(SimDisk(), SimDisk())
+    assert p.call("enqueue", b"one", b"1")[0] == "OK"
+    wall, mono = p.now - 500, p.now + replica.BEAT_MS
+    p.server.iterate(wall, mono)
+    assert protocol.parse(p.pipe.out, 0)[0]["op"] == "welcome"
+    p.follower.receive(bytes(p.pipe.out))
+    p.pipe.out.clear()
+    p.server.iterate(wall, mono + 1)  # heartbeat ack, wall time still frozen
+    # No more acks. After three seconds the leader replies at once without consuming an attempt.
+    later = mono + 3 * replica.BEAT_MS + 2
+    p.client.inbuf += protocol.request(1, "lease", (1, 1000))
+    lsn = p.server.engine.wal.last_lsn
+    p.server.iterate(wall, later)
+    assert protocol.reply_value("lease", *protocol.parse(p.client.out, 0)[:2]) == ("OK", [])
+    assert p.server.engine.wal.last_lsn == lsn and not p.server.engine.state.leased
+    # A new connection can replace the silent one even though the wall clock has yet to catch up.
+    new = p.server.connect()
+    new.inbuf += p.follower.hello()
+    p.server.iterate(wall, later + 1)
+    assert p.server.follower is new and p.pipe.closing
+
+
+@pytest.mark.parametrize("jump", [-500, 60_000])
+def test_live_link_keeps_leasing_across_wall_clock_corrections(jump):
+    p = Pair(SimDisk(), SimDisk())
+    status, job_id = p.call("enqueue", b"one", b"1")
+    assert status == "OK"
+    # Renew the silence timer before the wall-clock jump.
+    wall, mono = p.now + jump, p.now + 2 * replica.BEAT_MS
+    p.server.iterate(p.now, mono)
+    p.follower.receive(bytes(p.pipe.out))
+    p.pipe.out.clear()
+    p.server.iterate(p.now, mono + 1)
+    p.client.inbuf += protocol.request(1, "lease", (1, 500))
+    mono += 2 * replica.BEAT_MS  # beyond the initial silence deadline, within the renewed one
+    p.server.iterate(wall, mono)
+    assert not p.client.out and p.server.engine.state.leased == 1  # still gated on replication
+    p.follower.receive(bytes(p.pipe.out))
+    p.server.iterate(wall, mono + 1)
+    reply = protocol.reply_value("lease", *protocol.parse(p.client.out, 100)[:2])
+    assert reply == ("OK", [(job_id, 1, max(p.now, wall) + 500, b"one")])
+
+
+def test_catch_up_does_not_decode_a_segment_prefix_for_each_window(monkeypatch):
+    """Small windows, variable record counts, a segment roll, and a write during catch-up."""
+    cfg = Config(segment_bytes=100_000)
+    a, b = SimDisk(), SimDisk()
+    p = Pair(a, b, cfg)
+    assert p.call("enqueue", b"first", b"1")[0] == "OK"
+    p.server.close(p.pipe)
+    for i in range(60):
+        p.client.inbuf += protocol.request(i, "enqueue", (b"x", b"")) * (1 + i % 3)
+        p.spin(1)
+        if i == 30:
+            p.server.engine.wal.roll()
+    q = Pair(a, b, cfg)
+    decoded = []
+    decode = replica.decode_batch
+
+    def counted(data, off, lsn):
+        if off:  # leader reading a segment, not the follower decoding a frame at offset zero
+            decoded.append(lsn)
+        return decode(data, off, lsn)
+
+    monkeypatch.setattr(replica, "decode_batch", counted)
+    monkeypatch.setattr(replica, "SEND_HIGH", 1)  # exactly one batch per turn
+    q.spin(5)
+    assert not q.follower.synced
+    q.client.inbuf += protocol.request(61, "enqueue", (b"last", b"last"))
+    q.spin(60)
+    lsn = q.server.engine.wal.durable_lsn
+    assert q.server.acked == q.follower.engine.wal.durable_lsn == lsn
+    assert recovered(a).encode(lsn) == recovered(b).encode(lsn)
+    assert len(decoded) <= 70  # 60 batches, the initial checks, segment ends, one more enqueue
+
+
+def test_compaction_during_catch_up_reconnects_for_a_snapshot(monkeypatch):
+    cfg = Config(segment_bytes=100_000)
+    a, b = SimDisk(), SimDisk()
+    p = Pair(a, b, cfg)
+    assert p.call("enqueue", b"first", b"1")[0] == "OK"
+    p.server.close(p.pipe)
+    for i in range(6):
+        p.client.inbuf += protocol.request(i, "enqueue", (b"x", b""))
+        p.spin(1)
+    monkeypatch.setattr(replica, "SEND_HIGH", 1)
+    q = Pair(a, b, cfg)
+    q.spin(1)
+    assert not q.follower.synced
+    engine = q.server.engine
+    engine.wal.roll()
+    compact(a, engine.state, engine.wal)  # the previous segment is gone
+    q.spin(1)
+    assert q.pipe.closing and UNSYNCED in b.names()
+    r = Pair(a, b, cfg)
+    r.spin()
+    lsn = r.server.engine.wal.durable_lsn
+    assert r.follower.synced and r.follower.engine.wal.durable_lsn == lsn
+    assert recovered(a).encode(lsn) == recovered(b).encode(lsn)
