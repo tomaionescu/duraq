@@ -79,9 +79,9 @@ def serve_child(root: str, engine: str, sync: str, gc_mode: str, out: str) -> No
         last[0:2] = time.monotonic_ns() - t, n
         return durable
 
-    def timed_iterate(self, wall_ms: int):
+    def timed_iterate(self, wall_ms: int, mono_ms: int | None = None):
         last[0:2], t = (0, 0), time.monotonic_ns()
-        deadline = iterate(self, wall_ms)
+        deadline = iterate(self, wall_ms, mono_ms)
         loop.append((t, time.monotonic_ns() - t, last[0], last[1]))
         return deadline
 
